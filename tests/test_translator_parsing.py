@@ -15,6 +15,7 @@ from video_translate.core.translator.claude import (
     number_lines,
     parse_translations,
 )
+from video_translate.core.translator.fallback import FallbackEngine
 from video_translate.core.translator.local import LocalEngine, build_prompt, clean_response
 from video_translate.core.types import EngineSettings
 
@@ -107,11 +108,20 @@ class TestFactory:
         assert isinstance(engine, TranslationEngine)
         assert engine.name == "local"
 
-    def test_claude(self):
+    def test_claude_wrapped_with_local_fallback(self):
         engine = create_engine("claude", EngineSettings(claude_api_key="sk-test"))
-        assert isinstance(engine, ClaudeEngine)
+        assert isinstance(engine, FallbackEngine)
         assert isinstance(engine, TranslationEngine)
-        assert engine.name == "claude"
+        assert isinstance(engine._primary, ClaudeEngine)
+        assert isinstance(engine._secondary, LocalEngine)
+
+    def test_claude_cli_wrapped_with_local_fallback(self):
+        engine = create_engine("claude-cli", EngineSettings())
+        assert isinstance(engine, FallbackEngine)
+
+    def test_local_not_wrapped(self):
+        engine = create_engine("local", EngineSettings())
+        assert isinstance(engine, LocalEngine)
 
     def test_unknown_raises(self):
         with pytest.raises(ValueError):
@@ -120,4 +130,63 @@ class TestFactory:
     def test_claude_client_is_lazy(self):
         # 建構時不得建立 anthropic client（避免無 key 環境直接爆炸）
         engine = create_engine("claude", EngineSettings())
-        assert engine._client is None
+        assert engine._primary._client is None
+
+
+class _FakeEngine(TranslationEngine):
+    """測試用假引擎：依對照表翻譯，可設定 health 與強制失敗。"""
+
+    name = "fake"
+
+    def __init__(self, mapping=None, healthy=True, error=False):
+        self.mapping = mapping or {}
+        self.healthy = healthy
+        self.error = error
+        self.calls: list[list[str]] = []
+
+    def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+        self.calls.append(list(lines))
+        if self.error:
+            raise TranslationError("boom")
+        return [self.mapping.get(line, line) for line in lines]
+
+    def health_check(self):
+        return self.healthy, ""
+
+
+class TestFallbackEngine:
+    def test_untranslated_lines_go_to_secondary(self):
+        primary = _FakeEngine({"a": "甲"})  # b、c 翻不出來 → 原文回填
+        secondary = _FakeEngine({"b": "乙", "c": "丙"})
+        engine = FallbackEngine(primary, secondary)
+        out = engine.translate_chunk(["a", "b", "c"], source_lang="ja")
+        assert out == ["甲", "乙", "丙"]
+        assert secondary.calls == [["b", "c"]]  # 只補翻沒翻的
+
+    def test_all_translated_skips_secondary(self):
+        primary = _FakeEngine({"a": "甲"})
+        secondary = _FakeEngine()
+        engine = FallbackEngine(primary, secondary)
+        engine.translate_chunk(["a"], source_lang="ja")
+        assert secondary.calls == []
+
+    def test_unhealthy_secondary_keeps_primary_result(self):
+        primary = _FakeEngine()
+        secondary = _FakeEngine({"a": "甲"}, healthy=False)
+        engine = FallbackEngine(primary, secondary)
+        assert engine.translate_chunk(["a"], source_lang="ja") == ["a"]
+        assert secondary.calls == []
+
+    def test_secondary_error_keeps_primary_result(self):
+        primary = _FakeEngine()
+        secondary = _FakeEngine(error=True)
+        engine = FallbackEngine(primary, secondary)
+        assert engine.translate_chunk(["a"], source_lang="ja") == ["a"]
+
+    def test_health_check_only_once(self):
+        primary = _FakeEngine()
+        secondary = _FakeEngine({"a": "甲"})
+        engine = FallbackEngine(primary, secondary)
+        engine.translate_chunk(["a"], source_lang="ja")
+        engine.translate_chunk(["a"], source_lang="ja")
+        assert engine._secondary_ok is True
