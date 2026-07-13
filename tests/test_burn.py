@@ -169,6 +169,6 @@ def test_find_burn_ffmpeg_prefers_capable_candidate(monkeypatch):
     monkeypatch.setattr(burn, "find_ffmpeg", lambda: "/fake/slim-ffmpeg")
     monkeypatch.setattr(burn, "_supports_subtitles", lambda b: b == "/fake/full/ffmpeg")
     monkeypatch.setattr(burn, "_FFMPEG_FULL_CANDIDATES", ("/fake/full/ffmpeg",))
-    monkeypatch.setattr(burn.Path, "exists", lambda self: str(self) == "/fake/full/ffmpeg")
+    monkeypatch.setattr(burn.Path, "exists", lambda self: self.as_posix() == "/fake/full/ffmpeg")
     monkeypatch.setattr(burn, "_burn_ffmpeg_cache", None)
     assert burn.find_burn_ffmpeg() == "/fake/full/ffmpeg"
