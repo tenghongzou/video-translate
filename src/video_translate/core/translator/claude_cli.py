@@ -65,6 +65,9 @@ class ClaudeCliEngine(TranslationEngine):
                 ["claude", "-p", "--model", self._model, prompt],
                 capture_output=True,
                 text=True,
+                # Windows 預設 locale 編碼（如 cp950）解不了 CLI 的 UTF-8 輸出
+                encoding="utf-8",
+                errors="replace",
                 timeout=600,
             )
         except FileNotFoundError as exc:
