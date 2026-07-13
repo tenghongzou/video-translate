@@ -93,6 +93,23 @@ def split_long(segments: list[Segment], max_chars: int = 42) -> list[Segment]:
     return result
 
 
+def clamp_duration(segments: list[Segment], max_seconds: float = 10.0) -> list[Segment]:
+    """限制單句最長顯示時間。
+
+    ASR 在長段非語音（音樂等）崩潰時會給出跨數十分鐘的時間戳，
+    字幕掛在畫面上不動；一律截到 max_seconds。
+    """
+    return [
+        Segment(
+            start=seg.start,
+            end=min(seg.end, seg.start + max_seconds),
+            text=seg.text,
+            translation=seg.translation,
+        )
+        for seg in segments
+    ]
+
+
 def prepare(segments: list[Segment]) -> list[Segment]:
-    """normalize → merge_short → split_long 的組合入口。"""
-    return split_long(merge_short(normalize(segments)))
+    """normalize → merge_short → split_long → clamp_duration 的組合入口。"""
+    return clamp_duration(split_long(merge_short(normalize(segments))))

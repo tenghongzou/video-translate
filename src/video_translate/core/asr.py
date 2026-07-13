@@ -1,4 +1,9 @@
-"""faster-whisper 語音辨識。"""
+"""faster-whisper 語音辨識。
+
+長音檔一律分塊辨識：Silero VAD 的內部狀態在長段非語音（音樂、環境音）後
+會漂移，之後連真的語音都判成非語音（實測 2 小時影片只剩 5 句）；
+分塊讓 VAD 狀態每塊重置，時間戳再平移回全片座標。
+"""
 
 from __future__ import annotations
 
@@ -6,11 +11,22 @@ from pathlib import Path
 
 from .types import CancelCheck, EngineSettings, JobCancelled, ProgressCallback, Segment
 
+_SAMPLE_RATE = 16000
+_CHUNK_SECONDS = 600  # 10 分鐘一塊（20 分鐘以內實測無漂移）
+
 
 def _model_dir() -> str:
     from platformdirs import user_data_dir
 
     return str(Path(user_data_dir("VideoTranslate")) / "models")
+
+
+def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> list[int]:
+    """回傳每塊起點的 sample index（最後不足一塊也算一塊）。"""
+    chunk = chunk_seconds * _SAMPLE_RATE
+    if total_samples <= 0:
+        return []
+    return list(range(0, total_samples, chunk))
 
 
 def transcribe(
@@ -22,10 +38,12 @@ def transcribe(
 ) -> tuple[list[Segment], str]:
     """辨識音檔，回傳 (segments, 偵測到的語言碼)。
 
-    source_lang == "auto" 時交由 whisper 自動偵測。
+    source_lang == "auto" 時交由 whisper 自動偵測（以第一個有內容的塊為準，
+    之後鎖定該語言，避免無語音塊誤判）。
     """
     # lazy import：避免測試環境載入模型
     from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
 
     model = WhisperModel(
         settings.whisper_model,
@@ -34,13 +52,40 @@ def transcribe(
         download_root=_model_dir(),
     )
     language = None if source_lang == "auto" else source_lang
-    raw_segments, info = model.transcribe(str(wav), language=language, vad_filter=True)
 
-    duration = int(info.duration)
+    audio = decode_audio(str(wav), sampling_rate=_SAMPLE_RATE)
+    duration = int(len(audio) / _SAMPLE_RATE)
+
     segments: list[Segment] = []
-    for seg in raw_segments:
+    detected: str | None = language
+    for start_sample in chunk_offsets(len(audio)):
         if should_cancel is not None and should_cancel():
             raise JobCancelled()
-        segments.append(Segment(start=seg.start, end=seg.end, text=seg.text))
-        on_progress("transcribe", int(seg.end), duration, seg.text)
-    return segments, info.language
+        offset = start_sample / _SAMPLE_RATE
+        chunk = audio[start_sample : start_sample + _CHUNK_SECONDS * _SAMPLE_RATE]
+        raw_segments, info = model.transcribe(
+            chunk,
+            language=detected,
+            vad_filter=True,
+            # 長段非語音會讓解碼器以幻覺文字為前文而連鎖崩潰
+            condition_on_previous_text=False,
+        )
+        chunk_has_speech = False
+        for seg in raw_segments:
+            if should_cancel is not None and should_cancel():
+                raise JobCancelled()
+            chunk_has_speech = True
+            segments.append(
+                Segment(start=offset + seg.start, end=offset + seg.end, text=seg.text)
+            )
+            on_progress("transcribe", int(offset + seg.end), duration, seg.text)
+        if detected is None and chunk_has_speech:
+            detected = info.language  # 鎖定第一個有語音的塊偵測到的語言
+        # 無語音的塊也要推進進度，避免進度條長時間卡住
+        on_progress(
+            "transcribe",
+            min(int(offset) + _CHUNK_SECONDS, duration),
+            duration,
+            "",
+        )
+    return segments, detected or "unknown"
