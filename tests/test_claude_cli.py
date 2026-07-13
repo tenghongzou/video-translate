@@ -41,5 +41,28 @@ def test_parse_numbered_fullwidth_separator():
 
 def test_factory_dispatch():
     engine = create_engine("claude-cli", EngineSettings())
-    assert isinstance(engine, ClaudeCliEngine)
-    assert engine.name == "claude-cli"
+    # factory 會包一層本地備援，主引擎必須是 claude-cli
+    assert isinstance(engine._primary, ClaudeCliEngine)
+    assert engine._primary.name == "claude-cli"
+
+
+def test_translate_forces_utf8_decoding(monkeypatch):
+    """subprocess 必須明確指定 UTF-8——Windows 預設 locale 編碼（cp950）會炸。"""
+    from video_translate.core.translator import claude_cli
+
+    captured: dict = {}
+
+    class FakeResult:
+        returncode = 0
+        stdout = "1. 你好\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        return FakeResult()
+
+    monkeypatch.setattr(claude_cli.subprocess, "run", fake_run)
+    engine = ClaudeCliEngine(EngineSettings())
+    assert engine.translate_chunk(["hello"], source_lang="en") == ["你好"]
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
