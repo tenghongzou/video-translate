@@ -1,0 +1,99 @@
+"""本地引擎：OpenAI-compatible endpoint（Ollama / LM Studio / llama.cpp server）。
+
+Hunyuan-MT 是逐段翻譯模型，因此逐行送 request，不帶 context/glossary。
+"""
+
+from __future__ import annotations
+
+import re
+import time
+
+import httpx
+
+from ..types import EngineSettings
+from .base import TranslationEngine, TranslationError
+
+_TIMEOUT = 120.0
+_MAX_RETRIES = 2  # 失敗後再試 2 次，退避 1s / 2s
+
+# Hunyuan-MT 官方逐段翻譯 prompt
+_PROMPT_TEMPLATE = (
+    "Translate the following segment into Traditional Chinese (Taiwan), "
+    "without additional explanation.\n\n{text}"
+)
+
+# 模型偶爾會加的前綴（如「翻譯：」）
+_PREFIX_RE = re.compile(r"^(?:翻譯|譯文|翻译|译文|Translation)\s*[:：]\s*")
+
+# 模型偶爾會把整句包進引號
+_QUOTE_PAIRS = (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'"))
+
+
+def build_prompt(text: str) -> str:
+    """組出送給模型的 prompt。"""
+    return _PROMPT_TEMPLATE.format(text=text)
+
+
+def clean_response(text: str) -> str:
+    """清理模型回應：去頭尾空白、剝除「翻譯：」類前綴與包覆引號。"""
+    out = text.strip()
+    out = _PREFIX_RE.sub("", out).strip()
+    for left, right in _QUOTE_PAIRS:
+        if len(out) > 2 and out.startswith(left) and out.endswith(right):
+            out = out[len(left) : -len(right)].strip()
+            break
+    return out
+
+
+class LocalEngine(TranslationEngine):
+    """走 {base_url}/chat/completions 的本地翻譯引擎。"""
+
+    name = "local"
+
+    def __init__(self, settings: EngineSettings) -> None:
+        self._settings = settings
+        self._client = httpx.Client(base_url=settings.local_base_url, timeout=_TIMEOUT)
+
+    def translate_chunk(
+        self,
+        lines: list[str],
+        *,
+        source_lang: str,
+        context: str = "",
+        glossary: dict[str, str] | None = None,
+    ) -> list[str]:
+        # 逐段模型：一行一個 request；context/glossary 保留於介面但不使用
+        return [self._translate_line(line) for line in lines]
+
+    def _translate_line(self, line: str) -> str:
+        payload = {
+            "model": self._settings.local_model,
+            "messages": [{"role": "user", "content": build_prompt(line)}],
+        }
+        last_error: Exception | None = None
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                resp = self._client.post("/chat/completions", json=payload)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"] or ""
+            except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                last_error = exc
+                if attempt < _MAX_RETRIES:
+                    time.sleep(2**attempt)  # 1s、2s
+                continue
+            cleaned = clean_response(content)
+            return cleaned if cleaned else line  # 空回應以原文 fallback
+        raise TranslationError(
+            f"本地引擎翻譯失敗（{self._settings.local_base_url}）：{last_error}"
+        ) from last_error
+
+    def health_check(self) -> tuple[bool, str]:
+        try:
+            resp = self._client.get("/models")
+            resp.raise_for_status()
+        except httpx.HTTPError:
+            return False, "無法連線到本地引擎，請確認 Ollama 已啟動並已 pull 模型"
+        model = self._settings.local_model
+        if model in resp.text:  # 子字串比對即可
+            return True, f"本地引擎就緒（模型：{model}）"
+        return False, f"本地引擎已連線，但找不到模型 {model}，請先 pull"
