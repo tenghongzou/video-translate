@@ -28,7 +28,7 @@ def _supports_subtitles(binary: str) -> bool:
     try:
         result = subprocess.run(
             [binary, "-hide_banner", "-filters"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -97,6 +97,8 @@ def _probe_duration(video: Path) -> float:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         return float(result.stdout.strip())
@@ -128,7 +130,14 @@ def burn_subtitles(
         "-progress", "pipe:1",
         str(out),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     assert proc.stdout is not None
     for line in proc.stdout:
         if on_progress is None or total <= 0 or not line.startswith("out_time_us="):
