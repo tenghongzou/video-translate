@@ -27,7 +27,7 @@ from video_translate.app import settings_dialog, theme
 from video_translate.app.drop_zone import DropZone
 from video_translate.app.job_model import STATUS_LABELS, JobQueueModel
 from video_translate.app.settings_dialog import SettingsDialog
-from video_translate.app.worker import HealthCheckWorker, PipelineWorker
+from video_translate.app.worker import HealthCheckWorker, ModelPullWorker, PipelineWorker
 from video_translate.core.types import Job
 
 # (內部值, 顯示文字)
@@ -200,6 +200,8 @@ class MainWindow(QMainWindow):
         self._engine_settings = settings_dialog.load_engine_settings()
         self._health_workers: list[HealthCheckWorker] = []
         self._health_token = 0
+        self._pull_worker: ModelPullWorker | None = None
+        self._pull_attempted: set[tuple[str, str]] = set()  # (base_url, model) 每會話只自動 pull 一次
 
         # ---- 資料模型與 worker ----
         self._model = JobQueueModel(self)
@@ -410,6 +412,40 @@ class MainWindow(QMainWindow):
             return  # 過期結果（使用者已切換引擎）
         icon = "✅" if ok else "⚠️"
         self._health_label.setText(f"{icon} {engine_label}：{message}")
+        if not ok and self._current_engine() == "local":
+            self._maybe_auto_pull()
+
+    # ---- Ollama 自動下載模型 ----
+
+    def _maybe_auto_pull(self) -> None:
+        key = (self._engine_settings.local_base_url, self._engine_settings.local_model)
+        if self._pull_worker is not None or key in self._pull_attempted:
+            return
+        self._pull_attempted.add(key)
+        worker = ModelPullWorker(self._engine_settings, self)
+        worker.progress.connect(self._on_pull_progress)
+        worker.done.connect(self._on_pull_done)
+        worker.finished.connect(lambda w=worker: self._cleanup_pull_worker(w))
+        self._pull_worker = worker
+        worker.start()
+
+    def _on_pull_progress(self, text: str) -> None:
+        # 下載中使用者可能切去別的引擎，別蓋掉那邊的健康訊息
+        if self._current_engine() == "local":
+            self._health_label.setText(text)
+
+    def _on_pull_done(self, pulled: bool, message: str) -> None:
+        if pulled:
+            self._start_health_check()  # 重新檢查 → 顯示「本地引擎就緒」
+        elif message and self._current_engine() == "local":
+            self._health_label.setText(f"⚠️ {message}")
+        # pulled=False 且 message 為空＝不適用（非 Ollama／已有模型／取消），保留原訊息
+
+    def _cleanup_pull_worker(self, worker: ModelPullWorker) -> None:
+        if self._pull_worker is worker:
+            self._pull_worker = None
+        # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
+        worker.wait(3000)
 
     def _cleanup_health_worker(self, checker: HealthCheckWorker) -> None:
         if checker in self._health_workers:
@@ -439,4 +475,12 @@ class MainWindow(QMainWindow):
             _disconnect_all(checker.result, checker.finished)
             checker.wait(3000)
         self._health_workers.clear()
+        # 3) 模型下載 thread：設取消旗標（pull 會在下一個進度事件間中止）
+        if self._pull_worker is not None:
+            _disconnect_all(
+                self._pull_worker.progress, self._pull_worker.done, self._pull_worker.finished
+            )
+            self._pull_worker.cancel()
+            self._pull_worker.wait(5000)
+            self._pull_worker = None
         super().closeEvent(event)

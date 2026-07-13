@@ -110,7 +110,7 @@ class SettingsDialog(QDialog):
         self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
         local_form.addRow("Base URL：", self._local_url_edit)
         self._local_model_edit = LineEdit(local_group)
-        self._local_model_edit.setPlaceholderText("hunyuan-mt")
+        self._local_model_edit.setPlaceholderText("hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M")
         local_form.addRow("模型名：", self._local_model_edit)
         root.addWidget(local_group)
 

@@ -214,8 +214,12 @@ src/video_translate/
 - Claude API key 用 `keyring` 套件存入系統金鑰圈，不落明文
   （自動對應 macOS Keychain / Windows Credential Manager / Linux Secret Service）
 - 模型與快取目錄用 `platformdirs` 取得，不寫死平台路徑
-- 視窗底部狀態列顯示本地引擎健康狀態（偵測 Ollama endpoint 是否有 `hunyuan-mt` 模型），
-  未就緒時顯示一鍵指引（`ollama pull hunyuan-mt` 或切換 Claude）
+- 視窗底部狀態列顯示本地引擎健康狀態（偵測 Ollama endpoint 是否有 Hunyuan-MT 模型；
+  Ollama 官方 library 沒有這個模型，預設模型名是 HF 直拉的
+  `hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M`，原版權重）；
+  偵測到 Ollama 在跑但缺模型時**自動 `pull` 並在狀態列顯示下載進度**（每會話對同一
+  base_url+model 只嘗試一次；LM Studio 等非 Ollama endpoint 只顯示指引不亂 pull），
+  完全未就緒時顯示一鍵指引（啟動 Ollama 或切換 Claude）
 
 ### 10.4 打包發布（跨平台：macOS / Windows / Linux）
 

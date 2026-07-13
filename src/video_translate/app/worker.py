@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 
-from video_translate.core import pipeline
+from video_translate.core import ollama, pipeline
 from video_translate.core.translator import create_engine
 from video_translate.core.types import EngineSettings, Job, JobCancelled
 
@@ -122,3 +122,51 @@ class HealthCheckWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             ok, message = False, str(exc)
         self.result.emit(ok, message)
+
+
+class ModelPullWorker(QThread):
+    """本地引擎缺模型且 endpoint 是 Ollama 時，自動 pull 並回報進度。"""
+
+    progress = Signal(str)  # 給狀態列的顯示文字
+    done = Signal(bool, str)  # (pulled, message)；pulled=False 且 message 為空＝不適用
+
+    def __init__(self, settings: EngineSettings, parent=None) -> None:  # noqa: ANN001
+        super().__init__(parent)
+        self._settings = settings
+        self._cancelled = False
+        self._last_text = ""
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        base = self._settings.local_base_url
+        model = self._settings.local_model
+        # 非 Ollama（LM Studio 等）或模型其實已存在 → 不動作，保留原健康訊息
+        if not ollama.is_ollama(base) or ollama.has_model(base, model):
+            self.done.emit(False, "")
+            return
+        self.progress.emit(f"⬇️ 偵測到 Ollama，自動下載模型 {model}…")
+        try:
+            ollama.pull_model(
+                base,
+                model,
+                on_progress=self._on_pull_progress,
+                should_cancel=lambda: self._cancelled,
+            )
+        except ollama.PullCancelled:
+            self.done.emit(False, "")
+        except ollama.OllamaError as exc:
+            self.done.emit(
+                False, f"自動下載模型失敗：{exc}（可手動執行 ollama pull {model}）"
+            )
+        else:
+            self.done.emit(True, f"模型 {model} 下載完成")
+
+    def _on_pull_progress(self, status: str, completed: int | None, total: int | None) -> None:
+        text = f"⬇️ 下載模型 {self._settings.local_model}：" + ollama.format_progress(
+            status, completed, total
+        )
+        if text != self._last_text:  # pull 事件很密，相同文字不重複 emit
+            self._last_text = text
+            self.progress.emit(text)

@@ -53,7 +53,8 @@ class EngineSettings:
     """翻譯引擎設定（app 的設定頁與 CLI 參數都映射到這裡）。"""
 
     local_base_url: str = "http://localhost:11434/v1"  # Ollama / LM Studio
-    local_model: str = "hunyuan-mt"
+    # Ollama 官方 library 沒有 Hunyuan-MT，預設走 HF 直拉的原版權重 GGUF
+    local_model: str = "hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M"
     claude_model: str = "claude-opus-4-8"
     claude_api_key: str | None = None  # None → 交由 anthropic SDK 環境解析
     claude_cli_model: str = "haiku"  # claude -p 的 --model（haiku/sonnet/opus 或完整 ID）
