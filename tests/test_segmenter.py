@@ -1,7 +1,28 @@
 """segmenter 純函式單元測試。"""
 
-from video_translate.core.segmenter import merge_short, normalize, prepare, split_long
+from video_translate.core.segmenter import (
+    clamp_duration,
+    merge_short,
+    normalize,
+    prepare,
+    split_long,
+)
 from video_translate.core.types import Segment
+
+
+class TestClampDuration:
+    def test_clamps_absurdly_long_segment(self):
+        segs = clamp_duration([Segment(740.5, 7698.4, "行ってきます")], max_seconds=10.0)
+        assert segs[0].start == 740.5
+        assert segs[0].end == 750.5
+
+    def test_normal_segment_unchanged(self):
+        segs = clamp_duration([Segment(0.0, 3.2, "こんにちは")], max_seconds=10.0)
+        assert segs[0].end == 3.2
+
+    def test_prepare_applies_clamp(self):
+        segs = prepare([Segment(0.0, 5000.0, "行ってきます")])
+        assert segs[0].end <= 10.0
 
 
 class TestNormalize:
