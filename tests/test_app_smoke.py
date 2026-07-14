@@ -49,13 +49,25 @@ def no_model_download(monkeypatch, tmp_path):
 
     - 內置模型與 whisper 一律視為已下載（避免走首次設定/自動下載）
     - 待續跑佇列導向 tmp（關窗持久化不得污染使用者的 pending_queue.json）
+    - pipeline.run 擋掉：真管線會載 whisper 模型（開發機有快取時
+      GPU 初始化數秒），worker 超過 closeEvent 的 wait 上限 →
+      視窗銷毀後 QThread 仍在跑 → 直譯器關閉時 0xC0000409。
+      假身停在 running 直到取消，場景斷言穩定、關窗即收。
     """
     from video_translate.app import queue_store
-    from video_translate.core import asr, model_store
+    from video_translate.core import asr, model_store, pipeline
+    from video_translate.core.types import JobCancelled
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
     monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
     monkeypatch.setattr(queue_store, "pending_path", lambda: tmp_path / "pending_queue.json")
+
+    def _blocking_run(job, settings, on_progress, should_cancel=None):  # noqa: ANN001, ANN202
+        while should_cancel is not None and not should_cancel():
+            time.sleep(0.01)
+        raise JobCancelled()
+
+    monkeypatch.setattr(pipeline, "run", _blocking_run)
 
 
 @pytest.fixture()
@@ -79,6 +91,18 @@ def fake_keyring(monkeypatch):
     fk = FakeKeyring()
     monkeypatch.setattr(settings_dialog, "keyring", fk)
     return fk
+
+
+@pytest.fixture()
+def paused_worker(monkeypatch):
+    """讓 PipelineWorker 不啟動。
+
+    斷言「排隊中」狀態的測試必用：真 worker 會立刻撿走工作
+    （假 mp4 → 秒失敗），快機器上斷言必輸競態。
+    """
+    from video_translate.app.worker import PipelineWorker
+
+    monkeypatch.setattr(PipelineWorker, "start", lambda self, *args: None)
 
 
 # ---- 視窗/對話框煙霧 ----
@@ -707,7 +731,7 @@ def test_drop_zone_rejects_non_video_with_hint(qapp) -> None:
 # ---- Phase 3：本批選項確認條 / 全部取消 ----
 
 
-def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring) -> None:
+def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring, paused_worker) -> None:
     """拖入後出現本批確認條；「更改本批選項」重排仍在等待中的列。"""
     from video_translate.app.main_window import MainWindow
 
@@ -785,7 +809,7 @@ def test_cancel_all_marks_queued_cancelled(qapp, temp_settings, fake_keyring) ->
 
 
 def test_queue_persists_across_close_and_restores(
-    qapp, temp_settings, fake_keyring, tmp_path, monkeypatch
+    qapp, temp_settings, fake_keyring, tmp_path, monkeypatch, paused_worker
 ) -> None:
     from video_translate.app import queue_store
     from video_translate.app.main_window import MainWindow

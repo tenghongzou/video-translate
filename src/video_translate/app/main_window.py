@@ -1526,9 +1526,13 @@ class MainWindow(QMainWindow):
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
         self._health_token += 1
         # 1) 停掉 pipeline worker：等 thread 完全退出後再斷線，
-        #    避免關窗後殘留的 queued signal 打到已銷毀的視窗
+        #    避免關窗後殘留的 queued signal 打到已銷毀的視窗。
+        #    whisper 模型載入／音訊解碼本身無法中斷（GPU 初始化可達十數秒），
+        #    3 秒常常等不到 → QThread 活過視窗銷毀 → 直譯器關閉時
+        #    fail-fast（0xC0000409）。放寬到 30 秒：關窗本來就在收尾，
+        #    多等幾秒換取不崩潰。
         self._worker.stop()
-        self._worker.wait(3000)
+        self._worker.wait(30000)
         _disconnect_all(
             self._worker.jobStarted,
             self._worker.progress,
