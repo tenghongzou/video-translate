@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass
+import math
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,25 +26,35 @@ STATUS_LABELS: dict[str, str] = {
     "cancelled": "已取消",
 }
 
-# 「清除已完成」會移除的終態
+# 終態狀態值（不會再有進度事件）；注意「清除已完成」只清 done，
+# error/cancelled 留在佇列讓使用者看到原因並可重試
 FINISHED_STATUSES = ("done", "error", "cancelled")
 
 STAGE_LABELS: dict[str, str] = {
     "transcribe": "語音辨識",
-    "translate": "翻譯中",
+    "translate": "翻譯",
     "verify": "繁中驗證",
     "write": "寫出字幕",
     "burn": "燒錄影片",
 }
 
-# 各階段對應的全域進度區間（%）
+# 各階段對應的全域進度區間（%）——權重貼近實際耗時（語音辨識常占八成時間）
 _STAGE_SPANS: dict[str, tuple[int, int]] = {
-    "transcribe": (0, 50),
-    "translate": (50, 85),
-    "verify": (85, 88),
-    "write": (88, 90),
-    "burn": (90, 100),
+    "transcribe": (0, 78),
+    "translate": (78, 92),
+    "verify": (92, 96),
+    "write": (96, 97),
+    "burn": (97, 100),
 }
+
+# done/total 以「秒」計的階段（transcribe/burn；translate/verify 是句數）
+_CLOCK_STAGES = frozenset({"transcribe", "burn"})
+
+# 值得估剩餘時間的長階段（verify/write 通常幾秒內完成，不估）
+_ETA_STAGES = frozenset({"transcribe", "translate", "burn"})
+
+# 進度需累積超過這麼多秒才開始估剩餘時間，避免剛起步的抖動
+_ETA_MIN_ELAPSED = 15.0
 
 
 def stage_percent(stage: str, done: int, total: int) -> int:
@@ -51,6 +63,53 @@ def stage_percent(stage: str, done: int, total: int) -> int:
     frac = (done / total) if total > 0 else 0.0
     frac = min(max(frac, 0.0), 1.0)
     return int(lo + (hi - lo) * frac)
+
+
+def format_clock(seconds: float) -> str:
+    """秒數轉時鐘字串：90 → \"1:30\"；超過一小時帶時數：3661 → \"1:01:01\"。"""
+    s = max(int(seconds), 0)
+    hours, rest = divmod(s, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_stage_progress(stage: str, done: int, total: int, detail: str = "") -> str:
+    """把階段內進度格式化成人話。
+
+    - transcribe/burn 的 done/total 是「秒」→ 顯示時間 `0:30 / 1:40`
+    - translate/verify 的 done/total 是「句」→ 顯示 `42/120 句`
+    - total 為 0（如 transcribe 的「載入模型…」）→ 只顯示階段名＋detail
+    """
+    label = STAGE_LABELS.get(stage, stage)
+    if total <= 0:
+        return f"{label} {detail}" if detail else label
+    if stage in _CLOCK_STAGES:
+        return f"{label} {format_clock(done)} / {format_clock(total)}"
+    if stage in ("translate", "verify"):
+        return f"{label} {done}/{total} 句"
+    return f"{label} {done}/{total}"
+
+
+def format_remaining(seconds: float) -> str:
+    """剩餘秒數轉人話：不足一分鐘顯示「不到 1 分鐘」，其餘無條件進位到分鐘。"""
+    if seconds < 60:
+        return "約剩不到 1 分鐘"
+    return f"約剩 {math.ceil(seconds / 60)} 分鐘"
+
+
+def estimate_remaining_seconds(elapsed: float, advanced: int, remaining: int) -> float | None:
+    """線性外插估剩餘秒數。
+
+    以「本階段已耗時 elapsed 秒、進度前進 advanced 單位」推算速度，
+    回傳做完 remaining 單位還需要的秒數；資料不足（未跑滿門檻、
+    進度沒前進）時回 None 表示不估。
+    """
+    if elapsed <= _ETA_MIN_ELAPSED or advanced <= 0 or remaining < 0:
+        return None
+    rate = advanced / elapsed  # 單位/秒
+    return remaining / rate
 
 
 @dataclass
@@ -66,6 +125,12 @@ class JobItem:
     detail: str = ""
     error_message: str = ""
     output_path: Path | None = None
+    burn_note: str = ""  # 燒錄被略過的原因（如 .vtt 不支援），完成後顯示
+    # ---- 剩餘時間估算（JobItem 內部狀態，不進 model 對外介面）----
+    # 目前階段的起始時刻（time.monotonic()）與起始 done 值；階段切換時重置
+    _stage_started_at: float = field(default=0.0, repr=False)
+    _stage_start_done: int = field(default=0, repr=False)
+    _eta_seconds: float | None = field(default=None, repr=False)
 
     @property
     def percent(self) -> int:
@@ -75,21 +140,52 @@ class JobItem:
             return 0
         return stage_percent(self.stage, self.done, self.total)
 
+    def apply_progress(self, stage: str, done: int, total: int, detail: str) -> None:
+        """套用一次進度事件，並更新剩餘時間估算的內部狀態。"""
+        now = time.monotonic()
+        if stage != self.stage:
+            # 階段切換：重置估算基準，舊階段的速度不適用於新階段
+            self._stage_started_at = now
+            self._stage_start_done = done
+            self._eta_seconds = None
+        elif stage in _ETA_STAGES and total > 0:
+            self._eta_seconds = estimate_remaining_seconds(
+                elapsed=now - self._stage_started_at,
+                advanced=done - self._stage_start_done,
+                remaining=max(total - done, 0),
+            )
+        self.stage = stage
+        self.done = done
+        self.total = total
+        self.detail = detail
+        if stage == "burn" and "略過" in detail:
+            # 燒錄被略過（如 .vtt 字幕不支援）：記下原因，完成後併入階段文字
+            self.burn_note = detail
+
+    def reset_progress_tracking(self) -> None:
+        """清掉剩餘時間估算狀態（重試時用）。"""
+        self._stage_started_at = 0.0
+        self._stage_start_done = 0
+        self._eta_seconds = None
+
     @property
     def stage_text(self) -> str:
-        """列上顯示的階段文字，如「翻譯中 42/120」。"""
+        """列上顯示的階段文字，如「翻譯 42/120 句 · 約剩 3 分鐘」。"""
         if self.status == "queued":
             return "等待中"
         if self.status == "done":
-            return f"完成 → {self.output_path.name}" if self.output_path else "完成"
+            text = f"完成 → {self.output_path.name}" if self.output_path else "完成"
+            if self.burn_note:
+                text += f"（{self.burn_note}）"
+            return text
         if self.status == "error":
             return f"錯誤：{self.error_message}"
         if self.status == "cancelled":
             return "已取消"
-        label = STAGE_LABELS.get(self.stage, self.stage)
-        if self.total > 0:
-            return f"{label} {self.done}/{self.total}"
-        return label
+        text = format_stage_progress(self.stage, self.done, self.total, self.detail)
+        if self._eta_seconds is not None:
+            text += f" · {format_remaining(self._eta_seconds)}"
+        return text
 
 
 class JobQueueModel(QAbstractListModel):
@@ -173,11 +269,7 @@ class JobQueueModel(QAbstractListModel):
         row = self.row_of(job_id)
         if row is None:
             return  # 列已被清除，忽略過期事件
-        it = self._items[row]
-        it.stage = stage
-        it.done = done
-        it.total = total
-        it.detail = detail
+        self._items[row].apply_progress(stage, done, total, detail)
         self._emit_changed(row)
 
     def set_status(
@@ -213,15 +305,30 @@ class JobQueueModel(QAbstractListModel):
         it.detail = ""
         it.error_message = ""
         it.output_path = None
+        it.burn_note = ""
+        it.reset_progress_tracking()
         self._emit_changed(row)
         return it.job_id
 
+    def remove_job(self, job_id: int) -> bool:
+        """移除指定列（「移除」按鈕用）；job_id 不存在回 False。"""
+        row = self.row_of(job_id)
+        if row is None:
+            return False
+        self.beginRemoveRows(QModelIndex(), row, row)
+        del self._items[row]
+        self.endRemoveRows()
+        return True
+
     def clear_finished(self) -> list[int]:
-        """移除所有終態（done/error/cancelled）列，回傳被移除的 job_id。"""
+        """移除所有已完成（done）列，回傳被移除的 job_id。
+
+        error/cancelled 留在佇列，使用者才看得到失敗原因並可重試。
+        """
         removed: list[int] = []
         # 由後往前逐列移除，row 索引不會因先前的刪除而失效
         for row in reversed(range(len(self._items))):
-            if self._items[row].status in FINISHED_STATUSES:
+            if self._items[row].status == "done":
                 removed.append(self._items[row].job_id)
                 self.beginRemoveRows(QModelIndex(), row, row)
                 del self._items[row]

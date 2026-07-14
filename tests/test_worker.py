@@ -1,0 +1,171 @@
+"""worker 層：錯誤人話化（humanize_error）與防休眠（_SleepInhibitor）。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+
+pytest.importorskip("PySide6")
+
+from video_translate.app.worker import _SleepInhibitor, humanize_error  # noqa: E402
+
+
+# ---- humanize_error ----
+
+
+def test_humanize_httpx_connection_errors() -> None:
+    httpx = pytest.importorskip("httpx")
+
+    expected = "無法連上翻譯服務，請檢查網路後重試"
+    assert humanize_error(httpx.ConnectError("[Errno 61] Connection refused")) == expected
+    assert humanize_error(httpx.ConnectTimeout("timed out")) == expected
+    assert humanize_error(httpx.ReadTimeout("timed out")) == expected
+
+
+def test_humanize_anthropic_auth_error_by_class_name() -> None:
+    # 用類名比對，不 import anthropic → 用假類模擬即可
+    class AuthenticationError(Exception):
+        pass
+
+    assert (
+        humanize_error(AuthenticationError("Error code: 401"))
+        == "Claude API Key 無效或未設定，請到設定填入"
+    )
+
+
+def test_humanize_chinese_message_passthrough() -> None:
+    # 訊息已是中文 → 原樣回傳，不再包裝
+    assert humanize_error(RuntimeError("模型下載失敗，請重試")) == "模型下載失敗，請重試"
+    # 日文也算 CJK
+    assert humanize_error(RuntimeError("モデルがありません")) == "モデルがありません"
+
+
+def test_humanize_generic_error_keeps_original() -> None:
+    assert humanize_error(ValueError("bad value")) == "處理失敗：bad value"
+
+
+def test_worker_emits_humanized_error(monkeypatch) -> None:
+    """PipelineWorker.run 失敗時 emit 的是人話訊息。"""
+    import time
+    from pathlib import Path
+
+    from PySide6.QtWidgets import QApplication
+
+    from video_translate.app import worker as worker_mod
+    from video_translate.core.types import EngineSettings, Job
+
+    app = QApplication.instance() or QApplication([])
+
+    def boom(job, settings, on_progress, should_cancel=None):  # noqa: ANN001, ANN202
+        raise ValueError("bad value")
+
+    monkeypatch.setattr(worker_mod.pipeline, "run", boom)
+    worker = worker_mod.PipelineWorker()
+    failed: list[tuple[int, str]] = []
+    worker.jobFailed.connect(lambda job_id, msg: failed.append((job_id, msg)))
+    worker.enqueue(1, Job(video_path=Path("a.mp4")), EngineSettings())
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not failed:
+            app.processEvents()
+            time.sleep(0.01)
+    finally:
+        worker.stop()
+        worker.wait(3000)
+    app.processEvents()
+
+    assert failed == [(1, "處理失敗：bad value")]
+
+
+# ---- _SleepInhibitor ----
+
+
+def test_sleep_inhibitor_noop_on_non_darwin(monkeypatch) -> None:
+    """非 darwin 一律 no-op：不啟動任何子行程。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.sys, "platform", "linux")
+
+    def fail_popen(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("非 darwin 不應啟動 caffeinate")
+
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", fail_popen)
+    inhibitor = _SleepInhibitor()
+    inhibitor.start()
+    inhibitor.stop()
+    assert inhibitor._proc is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="darwin 限定")
+def test_sleep_inhibitor_start_stop_on_darwin() -> None:
+    """darwin 上 start/stop 不拋例外、冪等（不斷言 caffeinate 一定存在）。"""
+    inhibitor = _SleepInhibitor()
+    inhibitor.start()
+    inhibitor.start()  # 冪等：重複 start 不會多開行程
+    inhibitor.stop()
+    inhibitor.stop()  # 冪等：重複 stop 無害
+    assert inhibitor._proc is None
+
+
+def test_sleep_inhibitor_tolerates_popen_failure(monkeypatch) -> None:
+    """caffeinate 不存在（Popen 丟 OSError）→ 靜默放棄，不拋例外。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.sys, "platform", "darwin")
+
+    def raise_oserror(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise FileNotFoundError("caffeinate not found")
+
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", raise_oserror)
+    inhibitor = _SleepInhibitor()
+    inhibitor.start()
+    inhibitor.stop()
+    assert inhibitor._proc is None
+
+
+def test_sleep_inhibitor_restarts_dead_process(monkeypatch) -> None:
+    """caffeinate 自己死掉 → 下次 start 重新啟動。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.sys, "platform", "darwin")
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+            self.terminated = False
+
+        def poll(self):  # noqa: ANN202
+            return None if self.alive else 1
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.alive = False
+
+        def wait(self, timeout=None):  # noqa: ANN001, ANN202
+            return 0
+
+    created: list[FakeProc] = []
+
+    def fake_popen(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        proc = FakeProc()
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", fake_popen)
+    inhibitor = _SleepInhibitor()
+    inhibitor.start()
+    assert len(created) == 1
+    inhibitor.start()  # 還活著 → 冪等，不多開
+    assert len(created) == 1
+    created[0].alive = False  # 模擬 caffeinate 被殺
+    inhibitor.start()  # 死掉 → 重啟
+    assert len(created) == 2
+    inhibitor.stop()
+    assert created[1].terminated
+    assert inhibitor._proc is None

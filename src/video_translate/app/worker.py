@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import queue
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 
@@ -15,6 +17,79 @@ from PySide6.QtCore import QThread, Signal
 from video_translate.core import model_store, ollama, pipeline
 from video_translate.core.translator import create_engine
 from video_translate.core.types import EngineSettings, Job, JobCancelled
+
+
+def _contains_cjk(text: str) -> bool:
+    """訊息是否含中日韓字元（已是中文/日文訊息就不再包裝）。"""
+    for ch in text:
+        code = ord(ch)
+        if (
+            0x3040 <= code <= 0x30FF  # 日文假名
+            or 0x3400 <= code <= 0x4DBF  # CJK 擴充 A
+            or 0x4E00 <= code <= 0x9FFF  # CJK 統一表意文字
+            or 0xF900 <= code <= 0xFAFF  # CJK 相容表意文字
+            or 0xAC00 <= code <= 0xD7AF  # 韓文音節
+        ):
+            return True
+    return False
+
+
+def humanize_error(exc: Exception) -> str:
+    """把技術例外轉成使用者看得懂的中文訊息。
+
+    - httpx 連線/逾時類 → 提示檢查網路
+    - anthropic 的 AuthenticationError（用類名比對，避免 import anthropic）→ 提示設定 API Key
+    - 訊息本身已是中文 → 原樣回傳
+    - 其他 → 加「處理失敗：」前綴，保留原始訊息
+    """
+    mro_names = {c.__name__ for c in type(exc).__mro__}
+    module = type(exc).__module__ or ""
+    # httpx 的 ConnectError/ConnectTimeout/ReadTimeout… 都繼承 TransportError
+    if module.startswith("httpx") and "TransportError" in mro_names:
+        return "無法連上翻譯服務，請檢查網路後重試"
+    if "AuthenticationError" in mro_names:
+        return "Claude API Key 無效或未設定，請到設定填入"
+    message = str(exc)
+    if _contains_cjk(message):
+        return message
+    return f"處理失敗：{message}"
+
+
+class _SleepInhibitor:
+    """處理工作期間阻止 macOS 進入閒置睡眠（caffeinate -i）。
+
+    - 僅 darwin 有效，其他平台一律 no-op
+    - start/stop 冪等：重複呼叫、caffeinate 自己死掉都容忍
+    - caffeinate 不存在或啟動失敗 → 靜默放棄（防休眠是加分項，不能擋工作）
+    """
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        if sys.platform != "darwin":
+            return
+        # 已有活著的 caffeinate → 冪等 no-op；死掉的話重新啟動
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        try:
+            self._proc = subprocess.Popen(
+                ["caffeinate", "-i"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self._proc = None
+
+    def stop(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # 已死或殺不掉都容忍，caffeinate 是孤兒也無害
 
 
 @dataclass
@@ -41,6 +116,7 @@ class PipelineWorker(QThread):
         self._lock = threading.Lock()
         self._cancel_requested = False
         self._cancelled_ids: set[int] = set()
+        self._sleep_inhibitor = _SleepInhibitor()
 
     def enqueue(self, job_id: int, job: Job, settings: EngineSettings) -> None:
         self._queue.put(_QueuedJob(job_id=job_id, job=job, settings=settings))
@@ -56,9 +132,10 @@ class PipelineWorker(QThread):
             self._cancel_requested = True
 
     def stop(self) -> None:
-        """停止 worker 迴圈（並取消目前工作）。"""
+        """停止 worker 迴圈（並取消目前工作、解除防休眠）。"""
         self._running = False
         self.request_cancel_current()
+        self._sleep_inhibitor.stop()
 
     # ---- 內部 ----
 
@@ -71,6 +148,9 @@ class PipelineWorker(QThread):
             try:
                 item = self._queue.get(timeout=0.2)
             except queue.Empty:
+                # 佇列空且無進行中工作（本迴圈是逐一處理，走到這裡必然沒有）
+                # → 解除防休眠；stop() 冪等，反覆呼叫無害
+                self._sleep_inhibitor.stop()
                 continue
 
             # 已被移除的排隊工作：略過（id 用過即丟，避免集合無限成長）
@@ -84,6 +164,8 @@ class PipelineWorker(QThread):
             with self._lock:
                 self._cancel_requested = False
             job_id = item.job_id
+            # 處理工作期間阻止系統休眠（darwin 限定，其他平台 no-op）
+            self._sleep_inhibitor.start()
             self.jobStarted.emit(job_id)
 
             def on_progress(stage: str, done: int, total: int, detail: str, _id: int = job_id) -> None:
@@ -100,9 +182,12 @@ class PipelineWorker(QThread):
             except JobCancelled:
                 self.jobCancelled.emit(job_id)
             except Exception as exc:  # noqa: BLE001
-                self.jobFailed.emit(job_id, str(exc))
+                self.jobFailed.emit(job_id, humanize_error(exc))
             else:
                 self.jobFinished.emit(job_id, str(output))
+
+        # 迴圈結束（stop()）：確保 caffeinate 一定被收掉
+        self._sleep_inhibitor.stop()
 
 
 class HealthCheckWorker(QThread):

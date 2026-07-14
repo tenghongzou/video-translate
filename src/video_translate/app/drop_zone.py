@@ -1,4 +1,4 @@
-"""拖放區：接受影片檔拖入，或點擊開啟檔案對話框。"""
+"""拖放區：接受影片檔拖入，或點擊／按 Enter 開啟檔案對話框。"""
 
 from __future__ import annotations
 
@@ -11,13 +11,25 @@ from PySide6.QtGui import (
     QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFocusEvent,
+    QFont,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPen,
 )
 from PySide6.QtWidgets import QFileDialog, QLabel, QVBoxLayout, QWidget
+from qfluentwidgets import FluentIcon, IconWidget, isDarkTheme, qconfig, themeColor
 
 from video_translate.core.types import VIDEO_EXTENSIONS
+
+# 常態虛線邊框色（比舊的 #9a9a9a 對比更高，淺/深底皆達 3:1）
+_BORDER_COLOR = "#767676"
+
+
+def _secondary_text_color() -> str:
+    """次要文字灰：依主題挑達對比標準的灰階。"""
+    return "#9E9E9E" if isDarkTheme() else "#595959"
 
 
 def _extract_video_paths(mime) -> list[Path]:
@@ -35,7 +47,7 @@ def _extract_video_paths(mime) -> list[Path]:
 
 
 class DropZone(QWidget):
-    """大面積虛線框拖放區。"""
+    """大面積虛線框拖放區（可鍵盤聚焦，Enter/Space 開檔）。"""
 
     filesDropped = Signal(list)  # list[Path]
 
@@ -44,13 +56,42 @@ class DropZone(QWidget):
         self.setAcceptDrops(True)
         self.setMinimumHeight(160)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 鍵盤可達：Tab 聚焦後可用 Enter/Space 開檔
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("加入影片")
+        self.setAccessibleDescription("拖放影片檔到這裡，或按 Enter 選擇檔案")
         self._active = False
 
         layout = QVBoxLayout(self)
-        label = QLabel("🎬 拖放影片到這裡（支援多檔）\n或點擊選擇檔案", self)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setStyleSheet("font-size: 16px; color: palette(text); background: transparent;")
-        layout.addWidget(label)
+        layout.setSpacing(6)
+        layout.addStretch(1)
+
+        # 影片圖示：常態跟隨次要文字色，drag-over / 聚焦時換主題色
+        self._icon = IconWidget(FluentIcon.VIDEO, self)
+        self._icon.setFixedSize(32, 32)
+        layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # 主標／次標拆兩個 QLabel（字級用 pt，跟隨系統 DPI）
+        self._title_label = QLabel("拖放影片到這裡（支援多檔）", self)
+        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_font = QFont(self._title_label.font())
+        title_font.setPointSize(16)
+        self._title_label.setFont(title_font)
+        self._title_label.setStyleSheet("color: palette(text); background: transparent;")
+        layout.addWidget(self._title_label)
+
+        self._subtitle_label = QLabel("或點擊選擇檔案（⌘O）", self)
+        self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        subtitle_font = QFont(self._subtitle_label.font())
+        subtitle_font.setPointSize(13)  # macOS 72dpi 下等效 13px
+        self._subtitle_label.setFont(subtitle_font)
+        layout.addWidget(self._subtitle_label)
+
+        layout.addStretch(1)
+
+        self._apply_palette()
+        # 主題切換時重染圖示與次標（receiver 銷毀時 Qt 會自動斷線）
+        qconfig.themeChanged.connect(self._apply_palette)
 
     # ---- 拖放 ----
 
@@ -80,12 +121,19 @@ class DropZone(QWidget):
         else:
             event.ignore()
 
-    # ---- 點擊開檔 ----
+    # ---- 點擊 / 鍵盤開檔 ----
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self._open_file_dialog()
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self._open_file_dialog()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _open_file_dialog(self) -> None:
         patterns = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
@@ -99,17 +147,51 @@ class DropZone(QWidget):
     def _set_active(self, active: bool) -> None:
         if self._active != active:
             self._active = active
+            self._update_icon()
             self.update()
+
+    def _apply_palette(self) -> None:
+        """依目前主題重染次標與圖示（初始化與主題切換時呼叫）。"""
+        self._subtitle_label.setStyleSheet(
+            f"color: {_secondary_text_color()}; background: transparent;"
+        )
+        self._update_icon()
+
+    def _update_icon(self) -> None:
+        """圖示顏色：drag-over / 聚焦時用主題色，常態跟隨次要文字色。"""
+        color = themeColor() if (self._active or self.hasFocus()) else QColor(_secondary_text_color())
+        self._icon.setIcon(FluentIcon.VIDEO.icon(color=QColor(color)))
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        self._update_icon()
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        self._update_icon()
+        self.update()
+        super().focusOutEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = QColor("#0078d4") if self._active else QColor("#9a9a9a")
-        pen = QPen(color)
-        pen.setWidth(2)
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
         if self._active:
-            painter.setBrush(QColor(0, 120, 212, 20))
+            # drag-over：主題色 + 加粗到 3px（不只靠顏色區分）
+            pen = QPen(themeColor())
+            pen.setWidth(3)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            fill = QColor(themeColor())
+            fill.setAlpha(20)
+            painter.setBrush(fill)
+        elif self.hasFocus():
+            # 鍵盤聚焦：實線 focus ring（主題色）
+            pen = QPen(themeColor())
+            pen.setWidth(2)
+            pen.setStyle(Qt.PenStyle.SolidLine)
+        else:
+            pen = QPen(QColor(_BORDER_COLOR))
+            pen.setWidth(2)
+            pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
         rect = self.rect().adjusted(6, 6, -6, -6)
         painter.drawRoundedRect(rect, 12, 12)
