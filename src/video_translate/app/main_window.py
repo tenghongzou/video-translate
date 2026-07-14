@@ -27,11 +27,17 @@ from video_translate.app import settings_dialog, theme
 from video_translate.app.drop_zone import DropZone
 from video_translate.app.job_model import STATUS_LABELS, JobQueueModel
 from video_translate.app.settings_dialog import SettingsDialog
-from video_translate.app.worker import HealthCheckWorker, ModelPullWorker, PipelineWorker
+from video_translate.app.worker import (
+    GgufDownloadWorker,
+    HealthCheckWorker,
+    ModelPullWorker,
+    PipelineWorker,
+)
 from video_translate.core.types import Job
 
 # (內部值, 顯示文字)
 ENGINE_OPTIONS: list[tuple[str, str]] = [
+    ("embedded", "內置引擎（免安裝）"),
     ("local", "本地 Hunyuan"),
     ("claude", "Claude API"),
     ("claude-cli", "Claude CLI（免 API key）"),
@@ -203,6 +209,8 @@ class MainWindow(QMainWindow):
         self._health_token = 0
         self._pull_worker: ModelPullWorker | None = None
         self._pull_attempted: set[tuple[str, str]] = set()  # (base_url, model) 每會話只自動 pull 一次
+        self._gguf_worker: GgufDownloadWorker | None = None
+        self._gguf_attempted: set[tuple[str, str]] = set()  # (repo, filename) 每會話只自動下載一次
 
         # ---- 資料模型與 worker ----
         self._model = JobQueueModel(self)
@@ -290,7 +298,7 @@ class MainWindow(QMainWindow):
     # ---- QSettings ----
 
     def _load_settings(self) -> None:
-        engine = str(self._settings_store.value("engine", "local"))
+        engine = str(self._settings_store.value("engine", "embedded"))
         lang = str(self._settings_store.value("source_lang", "auto"))
         bilingual = self._settings_store.value("bilingual", False, type=bool)
         burn_in = self._settings_store.value("burn_in", False, type=bool)
@@ -414,8 +422,11 @@ class MainWindow(QMainWindow):
         icon = "✅" if ok else "⚠️"
         self._health_label.setText(f"{icon} {engine_label}：{message}")
         # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型
-        if not ok and self._current_engine() == "local" and self._current_lang() != "zh":
-            self._maybe_auto_pull()
+        if not ok and self._current_lang() != "zh":
+            if self._current_engine() == "local":
+                self._maybe_auto_pull()
+            elif self._current_engine() == "embedded":
+                self._maybe_download_gguf()
 
     # ---- Ollama 自動下載模型 ----
 
@@ -449,6 +460,38 @@ class MainWindow(QMainWindow):
         # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
         worker.wait(3000)
 
+    # ---- 內置引擎自動下載 GGUF 模型 ----
+
+    def _maybe_download_gguf(self) -> None:
+        key = (self._engine_settings.embedded_repo, self._engine_settings.embedded_filename)
+        if self._gguf_worker is not None or key in self._gguf_attempted:
+            return
+        self._gguf_attempted.add(key)
+        worker = GgufDownloadWorker(self._engine_settings, self)
+        worker.progress.connect(self._on_gguf_progress)
+        worker.done.connect(self._on_gguf_done)
+        worker.finished.connect(lambda w=worker: self._cleanup_gguf_worker(w))
+        self._gguf_worker = worker
+        worker.start()
+
+    def _on_gguf_progress(self, text: str) -> None:
+        # 下載中使用者可能切去別的引擎，別蓋掉那邊的健康訊息
+        if self._current_engine() == "embedded":
+            self._health_label.setText(text)
+
+    def _on_gguf_done(self, downloaded: bool, message: str) -> None:
+        if downloaded:
+            self._start_health_check()  # 重新檢查 → 顯示「內置引擎就緒」
+        elif message and self._current_engine() == "embedded":
+            self._health_label.setText(f"⚠️ {message}")
+        # downloaded=False 且 message 為空＝不適用（已有模型／取消），保留原訊息
+
+    def _cleanup_gguf_worker(self, worker: GgufDownloadWorker) -> None:
+        if self._gguf_worker is worker:
+            self._gguf_worker = None
+        # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
+        worker.wait(3000)
+
     def _cleanup_health_worker(self, checker: HealthCheckWorker) -> None:
         if checker in self._health_workers:
             self._health_workers.remove(checker)
@@ -461,6 +504,9 @@ class MainWindow(QMainWindow):
     # ---- 關閉 ----
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
+        #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
+        self._health_token += 1
         # 1) 停掉 pipeline worker：等 thread 完全退出後再斷線，
         #    避免關窗後殘留的 queued signal 打到已銷毀的視窗
         self._worker.stop()
@@ -485,4 +531,12 @@ class MainWindow(QMainWindow):
             self._pull_worker.cancel()
             self._pull_worker.wait(5000)
             self._pull_worker = None
+        # 4) GGUF 下載 thread：比照 pull worker 收尾
+        if self._gguf_worker is not None:
+            _disconnect_all(
+                self._gguf_worker.progress, self._gguf_worker.done, self._gguf_worker.finished
+            )
+            self._gguf_worker.cancel()
+            self._gguf_worker.wait(5000)
+            self._gguf_worker = None
         super().closeEvent(event)

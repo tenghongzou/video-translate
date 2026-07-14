@@ -9,6 +9,7 @@ dependencies = [
     "srt>=3.5",
     "anthropic>=0.40",
     "httpx>=0.27",
+    "llama-cpp-python>=0.3",
     "PySide6>=6.7",
     "PySide6-Fluent-Widgets>=1.5",
     "keyring>=25",

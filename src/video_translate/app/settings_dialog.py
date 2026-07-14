@@ -65,6 +65,8 @@ def load_engine_settings() -> EngineSettings:
         claude_api_key=_read_api_key() or None,
         claude_cli_model=str(s.value("claude_cli_model", d.claude_cli_model)) or d.claude_cli_model,
         whisper_model=str(s.value("whisper_model", d.whisper_model)) or d.whisper_model,
+        embedded_repo=str(s.value("embedded_repo", d.embedded_repo)) or d.embedded_repo,
+        embedded_filename=str(s.value("embedded_filename", d.embedded_filename)) or d.embedded_filename,
     )
 
 

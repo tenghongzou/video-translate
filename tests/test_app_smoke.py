@@ -43,6 +43,18 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def no_model_download(monkeypatch):
+    """煙霧測試不碰網路：內置模型一律視為已下載。
+
+    預設引擎是 embedded，開窗健康檢查若發現模型缺失會自動啟動
+    真實的 Hugging Face 下載（GgufDownloadWorker）——測試必須擋掉。
+    """
+    from video_translate.core import model_store
+
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
+
+
 @pytest.fixture()
 def temp_settings(monkeypatch, tmp_path):
     """把共用 QSettings 導向 tmp 的 ini 檔，不污染使用者設定。"""

@@ -10,6 +10,10 @@
 - qfluentwidgets 1.11.x 的 qss/圖示已編進 `_rc/resource.py`（Qt 資源模組），
   collect_data_files 目前回傳空集合，仍保留呼叫以相容未來改回鬆散檔案的版本。
 - ctranslate2 的 libctranslate2 dylib 用 collect_dynamic_libs 收。
+- llama-cpp-python（內置翻譯引擎 embedded 用）：libllama/libggml 系 dylib 在
+  llama_cpp/lib/ 下，用 collect_dynamic_libs 收；collect_data_files 另收
+  py.typed（本版無鬆散 .metal shader，Metal 後端已編進 libggml-metal.dylib，
+  若未來版本改回鬆散資源檔也一併涵蓋）。GGUF 模型不打包，首次使用下載。
 - ffmpeg 不打包：執行期偵測 PATH，程式內已有安裝引導訊息。
 - PySide6 只留 App 與 qfluentwidgets 真正用到的模組（qfluentwidgets 需要
   QtSvg/QtXml，不可排除）；QtWebEngine/Qt3D/QtQuick 等大型模組全排除瘦身。
@@ -34,9 +38,17 @@ datas = (
     + collect_data_files("qfluentwidgets")
     # faster_whisper/assets/silero_vad_*.onnx
     + collect_data_files("faster_whisper")
+    # llama_cpp 的 py.typed 與未來可能的 .metal shader 資源檔
+    # （lib/ 下的 dylib 也會被抓進來，與下方 collect_dynamic_libs 重複無妨，
+    #  PyInstaller 會依目的路徑去重）
+    + collect_data_files("llama_cpp")
 )
 
-binaries = collect_dynamic_libs("ctranslate2")
+binaries = (
+    collect_dynamic_libs("ctranslate2")
+    # llama-cpp-python 的 libllama/libggml 系 dylib（llama_cpp/lib/）
+    + collect_dynamic_libs("llama_cpp")
+)
 
 hiddenimports = [
     # core/asr.py 內 lazy import，保險起見明列
@@ -51,6 +63,11 @@ hiddenimports = [
     "keyring.backends.macOS",
     # asr.py lazy import
     "platformdirs",
+    # 內置翻譯引擎（embedded）：llama-cpp-python 為 lazy import，
+    # diskcache/jinja2 是它的執行期相依
+    "llama_cpp",
+    "diskcache",
+    "jinja2",
 ]
 
 excludes = [
