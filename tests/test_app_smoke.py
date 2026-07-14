@@ -431,6 +431,39 @@ def test_scene_switching(qapp, temp_settings, fake_keyring) -> None:
     qapp.processEvents()
 
 
+def test_queue_sidebar_visibility_rules(qapp, temp_settings, fake_keyring, paused_worker) -> None:
+    """佇列側欄：單支隱藏（單焦點）、批次自動滑出、手動切換持久化、失敗強制顯示。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert not window._sidebar.isVisible()  # 空佇列
+
+    ids = window._model.add_jobs([Job(video_path=Path("a.mp4"))])
+    qapp.processEvents()
+    assert not window._sidebar.isVisible()  # 單支：維持單焦點
+
+    ids += window._model.add_jobs([Job(video_path=Path("b.mp4"))])
+    qapp.processEvents()
+    assert window._sidebar.isVisible()  # 批次：自動滑出
+    assert window._sidebar_action.isChecked()
+    assert window._job_list.isVisible()
+
+    window._toggle_sidebar()
+    qapp.processEvents()
+    assert not window._sidebar.isVisible()  # 手動收起
+    assert str(window._settings_store.value("sidebar")) == "hidden"  # 偏好持久化
+
+    window._model.set_status(ids[0], "error", error_message="boom")
+    qapp.processEvents()
+    assert window._sidebar.isVisible()  # 失敗列帶重試入口，強制顯示
+
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
 def test_engine_setting_saved_via_dialog(qapp, temp_settings, fake_keyring) -> None:
     """引擎選單已移入設定對話框：儲存後 MainWindow 讀得到新引擎。"""
     from video_translate.app.main_window import MainWindow

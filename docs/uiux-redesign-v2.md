@@ -187,7 +187,10 @@ spacing: 4/8/12/16/20/24（4pt 網格）；radius: control 6 / card 10 / dropzon
 - ✅ ASR 快取（core/asr_cache）：重試命中快取顯示「使用先前的辨識結果，
   直接從翻譯階段續跑」；LRU 保留 20 份
 - ✅ App icon（scripts/make_icon.py：膠框＋字幕條、Azure 漸層 → .icns）
-- ⬜ 展開式佇列清單（方向 B 基因，需求出現再做）
+- ✅ 佇列側欄（方向 B 基因的落地形態，取代原規劃的展開式清單）：
+  佇列移到右側 260px 側欄，auto（≥2 支自動滑出）／檢視選單＋Ctrl+L
+  手動切換（偏好持久化）；error/cancelled 列強制顯示（逐檔重試/移除
+  入口只在列上）；單支維持單焦點、主舞台進度環不再被清單擠壓
 
 ### 驗收方法（無障礙）
 系統「鍵盤導覽」開/關各走一輪純 Tab 全流程；VoiceOver 實走「拖入→處理→失敗→重試→完成」；Accessibility Inspector 查 AX tree；深淺色 Digital Color Meter 抽測邊緣色值；系統文字放大至最大驗版面。
