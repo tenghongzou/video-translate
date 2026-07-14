@@ -35,6 +35,15 @@ def test_write_srt_bilingual(tmp_path):
     assert subs[1].content == "謝謝\nありがとう"
 
 
+def test_write_srt_bilingual_skips_identical_lines(tmp_path):
+    """中文影片譯文＝原文時，bilingual 不重複輸出兩行相同內容。"""
+    path = tmp_path / "out.srt"
+    write_srt([Segment(0.0, 1.0, "早安台北", "早安台北")], path, bilingual=True)
+
+    subs = list(srt.parse(path.read_text(encoding="utf-8")))
+    assert subs[0].content == "早安台北"
+
+
 def test_write_srt_fallback_to_source_text(tmp_path):
     path = tmp_path / "out.srt"
     write_srt([Segment(0.0, 1.0, "raw text", None)], path, bilingual=True)

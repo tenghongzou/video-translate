@@ -14,7 +14,7 @@ def _content(seg: Segment, bilingual: bool) -> str:
     """譯文為主；bilingual=True 時為「譯文\\n原文」；translation 為 None 時 fallback 原文。"""
     if seg.translation is None:
         return seg.text
-    if bilingual:
+    if bilingual and seg.translation != seg.text:
         return f"{seg.translation}\n{seg.text}"
     return seg.translation
 

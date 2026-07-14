@@ -16,6 +16,11 @@ CHUNK_SIZE = 40
 CONTEXT_LINES = 5
 
 
+def is_chinese(lang: str) -> bool:
+    """來源語言是否為中文（whisper 可能回 zh / yue，帶區域碼一律視為中文）。"""
+    return lang.startswith("zh") or lang == "yue"
+
+
 def _check_cancel(should_cancel: CancelCheck | None) -> None:
     if should_cancel is not None and should_cancel():
         raise JobCancelled()
@@ -45,6 +50,21 @@ def _translate(
         context = "\n".join(translations[-CONTEXT_LINES:])
         done = min(offset + CHUNK_SIZE, total)
         on_progress("translate", done, total, translations[-1] if translations else "")
+
+
+def _passthrough_zh(
+    segments: list[Segment],
+    on_progress: ProgressCallback,
+    should_cancel: CancelCheck | None,
+) -> None:
+    """中文影片免翻譯：原文轉台灣繁體後直接作為字幕內容。"""
+    from .zh_tw import to_zh_tw
+
+    total = len(segments)
+    for i, seg in enumerate(segments, start=1):
+        _check_cancel(should_cancel)
+        seg.translation = to_zh_tw(seg.text)
+        on_progress("verify", i, total, seg.translation)
 
 
 def _verify(
@@ -100,15 +120,19 @@ def run(
     # ③ 分段整理
     segments = segmenter.prepare(segments)
 
-    # ④ 翻譯
+    # ④⑤ 翻譯＋繁中保證（中文影片免翻譯，直接轉台灣繁體）
     source_lang = detected_lang if job.source_lang == "auto" else job.source_lang
-    engine = create_engine(job.engine, settings)
-    on_progress("translate", 0, len(segments), f"engine={job.engine}")
-    _translate(segments, source_lang, engine, on_progress, should_cancel, glossary)
+    if is_chinese(source_lang):
+        on_progress("translate", len(segments), len(segments), "中文影片，略過翻譯")
+        on_progress("verify", 0, len(segments), "")
+        _passthrough_zh(segments, on_progress, should_cancel)
+    else:
+        engine = create_engine(job.engine, settings)
+        on_progress("translate", 0, len(segments), f"engine={job.engine}")
+        _translate(segments, source_lang, engine, on_progress, should_cancel, glossary)
 
-    # ⑤ 繁中保證
-    on_progress("verify", 0, len(segments), "")
-    _verify(segments, source_lang, engine, on_progress, should_cancel, glossary)
+        on_progress("verify", 0, len(segments), "")
+        _verify(segments, source_lang, engine, on_progress, should_cancel, glossary)
 
     # ⑥ 輸出字幕（依副檔名選擇 writer）
     out = job.resolved_output_path()
