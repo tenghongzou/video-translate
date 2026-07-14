@@ -41,8 +41,8 @@ except ImportError:  # pragma: no cover - 版本差異防護
 
 import shutil
 
-from video_translate.app import icons, scenes, settings_dialog, theme, tokens, widgets
-from video_translate.core import asr, model_store
+from video_translate.app import icons, queue_store, scenes, settings_dialog, theme, tokens, widgets
+from video_translate.core import asr, model_store, subtitle
 from video_translate.app.drop_zone import DropZone, _extract_video_paths
 from video_translate.app.job_model import STATUS_LABELS, JobQueueModel
 from video_translate.app.settings_dialog import ENGINE_OPTIONS, SettingsDialog
@@ -121,6 +121,10 @@ class JobRowWidget(QFrame):
         self._play_button.clicked.connect(self._play_video)
         top.addWidget(self._play_button, 0)
 
+        self._preview_button = self._make_icon_button("預覽字幕（前 10 句）")
+        self._preview_button.clicked.connect(self._preview_subtitle)
+        top.addWidget(self._preview_button, 0)
+
         self._reveal_button = QPushButton("在資料夾顯示", self)
         self._reveal_button.clicked.connect(self._reveal_in_folder)
         top.addWidget(self._reveal_button, 0)
@@ -131,6 +135,7 @@ class JobRowWidget(QFrame):
             self._cancel_button,
             self._retry_button,
             self._play_button,
+            self._preview_button,
             self._reveal_button,
         )
 
@@ -204,6 +209,7 @@ class JobRowWidget(QFrame):
         self._cancel_button.setAccessibleName(f"取消 {name}")
         self._retry_button.setAccessibleName(f"重試 {name}")
         self._play_button.setAccessibleName(f"播放 {name}")
+        self._preview_button.setAccessibleName(f"預覽 {name} 的字幕")
         self._reveal_button.setAccessibleName(f"在資料夾顯示 {name}")
 
         # icon 顏色跟隨主題次要文字色（refresh_theme 時會重進這裡重染）
@@ -212,6 +218,7 @@ class JobRowWidget(QFrame):
         self._cancel_button.setIcon(icons.icon("x", secondary, 16))
         self._retry_button.setIcon(icons.icon("retry", secondary, 16))
         self._play_button.setIcon(icons.icon("play", secondary, 16))
+        self._preview_button.setIcon(icons.icon("doc", secondary, 16))
 
         # 依狀態切換操作按鈕（含焦點保護）；取消常是「不要這個了」，也給移除
         visibility = [
@@ -219,6 +226,7 @@ class JobRowWidget(QFrame):
             (self._cancel_button, item.status == "running"),
             (self._retry_button, item.status in ("error", "cancelled")),
             (self._play_button, item.status == "done"),
+            (self._preview_button, item.status == "done" and item.output_path is not None),
             (self._reveal_button, item.status == "done" and item.output_path is not None),
         ]
         # 先顯示會出現的按鈕，焦點才有地方可去
@@ -255,6 +263,21 @@ class JobRowWidget(QFrame):
         """用系統預設播放器開影片——字幕檔在旁邊，播放器會自動載入。"""
         item = self._model.item(self._row)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(item.job.video_path)))
+
+    def _preview_subtitle(self) -> None:
+        """字幕前 10 句預覽——品質信任的最小可行版本。"""
+        item = self._model.item(self._row)
+        if item.output_path is None:
+            return
+        try:
+            cues = subtitle.preview_cues(item.output_path, limit=10)
+        except Exception as exc:  # noqa: BLE001 - 檔案/解析例外型別繁雜（含 srt 套件）
+            QMessageBox.warning(
+                self.window(), "無法預覽", f"讀取 {item.output_path.name} 失敗：{exc}"
+            )
+            return
+        dialog = SubtitlePreviewDialog(item.output_path.name, cues, self.window())
+        dialog.exec()
 
 
 class JobListPanel(QScrollArea):
@@ -393,6 +416,57 @@ class SetupCard(QFrame):
         self._progress.set_error(True)
         self._status_label.setText(message)
         self._retry_button.show()
+
+
+class SubtitlePreviewDialog(QDialog):
+    """字幕前 N 句預覽：時間＋文字逐句列出，確認翻譯品質不必開播放器。"""
+
+    def __init__(
+        self, title: str, cues: list[tuple[str, str]], parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"字幕預覽 — {title}")
+        self.setMinimumSize(460, 360)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget(scroll)
+        rows = QVBoxLayout(container)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(8)
+        secondary = theme.secondary_text_color()
+        for start, text in cues:
+            time_label = QLabel(start, container)
+            time_label.setStyleSheet(f"color: {secondary};")
+            rows.addWidget(time_label)
+            text_label = QLabel(text, container)
+            text_label.setWordWrap(True)
+            text_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            rows.addWidget(text_label)
+        rows.addStretch(1)
+        scroll.setWidget(container)
+        root.addWidget(scroll, 1)
+
+        note = QLabel(f"僅顯示前 {len(cues)} 句——完整字幕請用「在資料夾顯示」開啟檔案", self)
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {secondary};")
+        root.addWidget(note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        close_button = QPushButton("關閉", self)
+        close_button.setDefault(True)
+        close_button.clicked.connect(self.accept)
+        theme.ensure_keyboard_focus(close_button)
+        buttons.addWidget(close_button)
+        root.addLayout(buttons)
 
 
 class BatchOptionsDialog(QDialog):
@@ -596,6 +670,8 @@ class MainWindow(QMainWindow):
         self._update_scene()
         self._update_clear_button()
         self._start_health_check()
+        # 上次關窗時暫停的工作：自動續跑（關窗＝暫停，不是毀滅）
+        self._restore_pending_jobs()
 
     # ---- 選單列 ----
 
@@ -917,6 +993,34 @@ class MainWindow(QMainWindow):
         # 本批選項確認條：把「這批用了什麼設定」攤在眼前，還能後悔
         self._last_batch_ids = job_ids
         self._show_batch_bar()
+
+    # ---- 佇列持久化：關窗暫停、開窗續跑 ----
+
+    def _restore_pending_jobs(self) -> None:
+        jobs = queue_store.load_pending()
+        queue_store.clear()
+        if not jobs:
+            return
+        job_ids = self._model.add_jobs(jobs)
+        for job_id, job in zip(job_ids, jobs):
+            self._worker.enqueue(job_id, job, self._engine_settings)
+        bar = widgets.InlineBanner(
+            f"已恢復上次未完成的 {len(jobs)} 支影片，繼續處理中",
+            self.centralWidget(),
+            tone="info",
+        )
+        bar.closed.connect(self._on_transient_banner_closed)
+        self._root_layout.insertWidget(2, bar)
+        timer = QTimer(bar)
+        timer.setSingleShot(True)
+        timer.timeout.connect(bar._on_close_clicked)
+        timer.start(10000)
+
+    def _on_transient_banner_closed(self) -> None:
+        bar = self.sender()
+        if isinstance(bar, QWidget):
+            self._root_layout.removeWidget(bar)
+            bar.deleteLater()
 
     # ---- 本批選項確認條 ----
 
@@ -1383,7 +1487,10 @@ class MainWindow(QMainWindow):
     # ---- 關閉 ----
 
     def _confirm_close(self) -> bool:
-        """有處理中/排隊中的工作時詢問是否結束；測試可 monkeypatch 此方法。"""
+        """有處理中/排隊中的工作時詢問是否結束；測試可 monkeypatch 此方法。
+
+        關窗＝暫停：未完成的工作會保存，下次開啟自動繼續（佇列持久化）。
+        """
         n = sum(
             1
             for row in range(self._model.rowCount())
@@ -1393,8 +1500,8 @@ class MainWindow(QMainWindow):
             return True
         reply = QMessageBox.question(
             self,
-            "確定結束？",
-            f"還有 {n} 個工作處理中或排隊中，結束會中止它們。",
+            "暫停並結束？",
+            f"還有 {n} 個工作未完成。\n結束後會先暫停，下次開啟 App 時自動繼續。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1404,6 +1511,14 @@ class MainWindow(QMainWindow):
         if not self._confirm_close():
             event.ignore()
             return
+        # 未完成的工作寫入待續跑佇列（沒有就清掉舊檔），下次開啟自動繼續
+        queue_store.save_pending(
+            [
+                self._model.item(row).job
+                for row in range(self._model.rowCount())
+                if self._model.item(row).status in ("running", "queued")
+            ]
+        )
         self._tray.hide()
         # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
