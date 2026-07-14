@@ -11,11 +11,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +32,19 @@ KEYRING_API_KEY_NAME = "claude_api_key"
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3"]
 CLAUDE_CLI_MODELS = ["haiku", "sonnet", "opus"]
 OUTPUT_FORMATS = ["srt", "vtt"]
+
+# 下拉選單的人話標籤（值仍是上面兩張表，順序一一對應）
+WHISPER_CHOICE_LABELS: dict[str, str] = {
+    "tiny": "最快（品質最低）",
+    "base": "快",
+    "small": "平衡",
+    "medium": "較準",
+    "large-v3": "最準（預設，較慢）",
+}
+OUTPUT_FORMAT_LABELS: dict[str, str] = {
+    "srt": "SRT（通用，預設）",
+    "vtt": "WebVTT（網頁播放器用）",
+}
 
 # (內部值, 顯示文字)——預設 embedded 對一般使用者是唯一正解，
 # 引擎切換屬進階決策，收在設定而不佔主畫面（uiux-redesign-v2 Phase 2）
@@ -95,95 +109,26 @@ def load_glossary_path() -> Path | None:
 
 
 class SettingsDialog(QDialog):
-    """分組設定對話框：語音辨識 / 本地引擎 / Claude API / Claude CLI / 輸出。"""
+    """macOS 偏好設定式分頁對話框：「一般」與「翻譯引擎」。
+
+    一般＝使用者心智模型的決策（辨識精準度、輸出、術語表）；
+    翻譯引擎＝進階參數，且只顯示所選引擎那一組（QStackedWidget），
+    不再把四個引擎的工程參數全部攤在臉上。
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("設定")
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(540)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(10)
+        root.setSpacing(12)
 
-        # ---- 翻譯引擎 ----
-        engine_group = QGroupBox("翻譯引擎", self)
-        engine_form = QFormLayout(engine_group)
-        self._engine_combo = QComboBox(engine_group)
-        for _, label in ENGINE_OPTIONS:
-            self._engine_combo.addItem(label)
-        self._engine_combo.setAccessibleName("翻譯引擎")
-        engine_form.addRow("引擎：", self._engine_combo)
-        engine_hint = QLabel("預設的內置引擎免安裝即可用；其他選項需自行架設或申請。", engine_group)
-        engine_hint.setStyleSheet(f"color: {theme.secondary_text_color()};")
-        engine_form.addRow("", engine_hint)
-        root.addWidget(engine_group)
-
-        # ---- 語音辨識 ----
-        asr_group = QGroupBox("語音辨識", self)
-        asr_form = QFormLayout(asr_group)
-        self._whisper_combo = QComboBox(asr_group)
-        self._whisper_combo.addItems(WHISPER_MODELS)
-        asr_form.addRow("Whisper 模型：", self._whisper_combo)
-        hint = QLabel("模型越大越準確，但速度越慢、越吃資源。", asr_group)
-        # palette(mid) 對比僅約 2.5:1，改用達標次要灰（WCAG 1.4.3）
-        hint.setStyleSheet(f"color: {theme.secondary_text_color()};")
-        asr_form.addRow("", hint)
-        root.addWidget(asr_group)
-
-        # ---- 本地引擎 ----
-        local_group = QGroupBox("本地引擎（Ollama / LM Studio）", self)
-        local_form = QFormLayout(local_group)
-        self._local_url_edit = QLineEdit(local_group)
-        self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
-        local_form.addRow("Base URL：", self._local_url_edit)
-        self._local_model_edit = QLineEdit(local_group)
-        self._local_model_edit.setPlaceholderText("hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M")
-        local_form.addRow("模型名：", self._local_model_edit)
-        root.addWidget(local_group)
-
-        # ---- Claude API ----
-        claude_group = QGroupBox("Claude API", self)
-        claude_form = QFormLayout(claude_group)
-        self._claude_model_edit = QLineEdit(claude_group)
-        self._claude_model_edit.setPlaceholderText("claude-opus-4-8")
-        claude_form.addRow("模型名：", self._claude_model_edit)
-        self._api_key_edit = QLineEdit(claude_group)
-        self._api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._api_key_edit.setPlaceholderText("留空則改用 ANTHROPIC_API_KEY 環境變數")
-        claude_form.addRow("API Key：", self._api_key_edit)
-        root.addWidget(claude_group)
-
-        # ---- Claude CLI ----
-        cli_group = QGroupBox("Claude CLI", self)
-        cli_form = QFormLayout(cli_group)
-        self._cli_model_combo = QComboBox(cli_group)
-        self._cli_model_combo.addItems(CLAUDE_CLI_MODELS)
-        cli_form.addRow("模型：", self._cli_model_combo)
-        root.addWidget(cli_group)
-
-        # ---- 輸出 ----
-        out_group = QGroupBox("輸出", self)
-        out_form = QFormLayout(out_group)
-        glossary_row = QHBoxLayout()
-        self._glossary_edit = QLineEdit(out_group)
-        self._glossary_edit.setReadOnly(True)
-        self._glossary_edit.setPlaceholderText("未設定")
-        self._glossary_edit.setAccessibleName("術語表路徑")
-        glossary_row.addWidget(self._glossary_edit, 1)
-        browse_button = QPushButton("選擇…", out_group)
-        browse_button.setAccessibleName("選擇術語表檔案")
-        browse_button.clicked.connect(self._pick_glossary)
-        glossary_row.addWidget(browse_button, 0)
-        clear_button = QPushButton("清除", out_group)
-        clear_button.setAccessibleName("清除術語表")
-        clear_button.clicked.connect(lambda: self._glossary_edit.setText(""))
-        glossary_row.addWidget(clear_button, 0)
-        out_form.addRow("術語表：", glossary_row)
-        self._format_combo = QComboBox(out_group)
-        self._format_combo.addItems(OUTPUT_FORMATS)
-        out_form.addRow("輸出格式：", self._format_combo)
-        root.addWidget(out_group)
+        tabs = QTabWidget(self)
+        tabs.addTab(self._build_general_tab(), "一般")
+        tabs.addTab(self._build_engine_tab(), "翻譯引擎")
+        root.addWidget(tabs, 1)
 
         # ---- 按鈕列 ----
         buttons = QHBoxLayout()
@@ -199,22 +144,146 @@ class SettingsDialog(QDialog):
         root.addLayout(buttons)
 
         # macOS 鍵盤導覽關閉時 Tab 會跳過按鈕/下拉，一律明確宣告可聚焦
-        theme.ensure_keyboard_focus(
-            self._engine_combo,
-            self._whisper_combo,
-            self._local_url_edit,
-            self._local_model_edit,
-            self._claude_model_edit,
-            self._api_key_edit,
-            self._cli_model_combo,
-            browse_button,
-            clear_button,
-            self._format_combo,
-            cancel_button,
-            self._save_button,
-        )
+        theme.ensure_keyboard_focus(cancel_button, self._save_button)
 
         self._load()
+
+    # ---- 分頁 ----
+
+    @staticmethod
+    def _hint(text: str, parent: QWidget) -> QLabel:
+        label = QLabel(text, parent)
+        label.setWordWrap(True)
+        label.setStyleSheet(f"color: {theme.secondary_text_color()};")
+        return label
+
+    def _build_general_tab(self) -> QWidget:
+        page = QWidget(self)
+        form = QFormLayout(page)
+        form.setContentsMargins(20, 20, 20, 20)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+
+        # 辨識精準度：人話標籤（值仍是 whisper 模型名，順序同 WHISPER_MODELS）
+        self._whisper_combo = QComboBox(page)
+        self._whisper_combo.addItems(
+            [WHISPER_CHOICE_LABELS.get(m, m) for m in WHISPER_MODELS]
+        )
+        self._whisper_combo.setAccessibleName("語音辨識精準度")
+        form.addRow("辨識精準度：", self._whisper_combo)
+        form.addRow("", self._hint("越準確的模型速度越慢、越吃資源。", page))
+
+        self._format_combo = QComboBox(page)
+        self._format_combo.addItems(
+            [OUTPUT_FORMAT_LABELS.get(f, f) for f in OUTPUT_FORMATS]
+        )
+        self._format_combo.setAccessibleName("字幕輸出格式")
+        form.addRow("輸出格式：", self._format_combo)
+
+        glossary_row = QHBoxLayout()
+        self._glossary_edit = QLineEdit(page)
+        self._glossary_edit.setReadOnly(True)
+        self._glossary_edit.setPlaceholderText("未設定")
+        self._glossary_edit.setAccessibleName("術語表路徑")
+        glossary_row.addWidget(self._glossary_edit, 1)
+        browse_button = QPushButton("選擇…", page)
+        browse_button.setAccessibleName("選擇術語表檔案")
+        browse_button.clicked.connect(self._pick_glossary)
+        glossary_row.addWidget(browse_button, 0)
+        clear_button = QPushButton("清除", page)
+        clear_button.setAccessibleName("清除術語表")
+        clear_button.clicked.connect(lambda: self._glossary_edit.setText(""))
+        glossary_row.addWidget(clear_button, 0)
+        form.addRow("術語表：", glossary_row)
+        form.addRow("", self._hint("固定譯法的詞彙表（人名、專有名詞），選填。", page))
+
+        theme.ensure_keyboard_focus(
+            self._whisper_combo, self._format_combo, browse_button, clear_button
+        )
+        return page
+
+    def _build_engine_tab(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        self._engine_combo = QComboBox(page)
+        for _, label in ENGINE_OPTIONS:
+            self._engine_combo.addItem(label)
+        self._engine_combo.setAccessibleName("翻譯引擎")
+        form.addRow("引擎：", self._engine_combo)
+        form.addRow(
+            "", self._hint("預設的內置引擎免安裝即可用；其他選項需自行架設或申請。", page)
+        )
+        layout.addLayout(form)
+
+        # 只顯示所選引擎的參數（不再四組全部攤開）
+        self._engine_stack = QStackedWidget(page)
+        self._engine_stack.addWidget(self._build_embedded_page())  # embedded
+        self._engine_stack.addWidget(self._build_local_page())  # local
+        self._engine_stack.addWidget(self._build_claude_page())  # claude
+        self._engine_stack.addWidget(self._build_cli_page())  # claude-cli
+        self._engine_combo.currentIndexChanged.connect(self._engine_stack.setCurrentIndex)
+        layout.addWidget(self._engine_stack)
+        layout.addStretch(1)
+
+        theme.ensure_keyboard_focus(self._engine_combo)
+        return page
+
+    def _build_embedded_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 6, 0, 0)
+        layout.addWidget(
+            self._hint("模型（約 4.3 GB）由 App 自動下載與管理，不需要任何設定。", page)
+        )
+        layout.addStretch(1)
+        return page
+
+    def _build_local_page(self) -> QWidget:
+        page = QWidget(self)
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 6, 0, 0)
+        form.setHorizontalSpacing(12)
+        self._local_url_edit = QLineEdit(page)
+        self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
+        form.addRow("Base URL：", self._local_url_edit)
+        self._local_model_edit = QLineEdit(page)
+        self._local_model_edit.setPlaceholderText("hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M")
+        form.addRow("模型名：", self._local_model_edit)
+        form.addRow("", self._hint("需要自行執行 Ollama 或 LM Studio。", page))
+        theme.ensure_keyboard_focus(self._local_url_edit, self._local_model_edit)
+        return page
+
+    def _build_claude_page(self) -> QWidget:
+        page = QWidget(self)
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 6, 0, 0)
+        form.setHorizontalSpacing(12)
+        self._claude_model_edit = QLineEdit(page)
+        self._claude_model_edit.setPlaceholderText("claude-opus-4-8")
+        form.addRow("模型名：", self._claude_model_edit)
+        self._api_key_edit = QLineEdit(page)
+        self._api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_key_edit.setPlaceholderText("留空則改用 ANTHROPIC_API_KEY 環境變數")
+        form.addRow("API Key：", self._api_key_edit)
+        theme.ensure_keyboard_focus(self._claude_model_edit, self._api_key_edit)
+        return page
+
+    def _build_cli_page(self) -> QWidget:
+        page = QWidget(self)
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 6, 0, 0)
+        form.setHorizontalSpacing(12)
+        self._cli_model_combo = QComboBox(page)
+        self._cli_model_combo.addItems(CLAUDE_CLI_MODELS)
+        form.addRow("模型：", self._cli_model_combo)
+        form.addRow("", self._hint("使用已登入的 Claude CLI（claude -p），免 API Key。", page))
+        theme.ensure_keyboard_focus(self._cli_model_combo)
+        return page
 
     # ---- 載入 / 儲存 ----
 
