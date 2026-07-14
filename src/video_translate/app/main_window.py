@@ -56,6 +56,7 @@ from video_translate.app.worker import (
 from video_translate.core.types import Job
 
 WINDOW_TITLE = "影片自動字幕翻譯"
+_SIDEBAR_WIDTH = 260  # 佇列側欄寬度（px）
 
 # (內部值, 顯示文字)
 LANG_OPTIONS: list[tuple[str, str]] = [
@@ -540,7 +541,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
-        self.resize(760, 640)
+        self.resize(880, 640)  # 佇列側欄（260px）滑出後主舞台仍有餘裕
         self.setMinimumSize(720, 480)
 
         self._settings_store = settings_dialog.open_settings()
@@ -574,7 +575,10 @@ class MainWindow(QMainWindow):
         self._worker.jobCancelled.connect(self._on_job_cancelled)
         self._worker.start()
 
-        # ---- 版面：Header 在上、中央舞台是場景狀態機、佇列在下 ----
+        # ---- 版面：Header 在上、下方＝主欄（場景狀態機）＋右側佇列側欄 ----
+        # 側欄顯示偏好："auto"（≥2 支自動出現）| "shown" | "hidden"（Ctrl+L 切換）
+        self._sidebar_pref = str(self._settings_store.value("sidebar", "auto"))
+
         central = QWidget(self)
         root = QVBoxLayout(central)
         self._root_layout = root
@@ -589,11 +593,16 @@ class MainWindow(QMainWindow):
         separator.setStyleSheet("background: palette(midlight); border: none;")
         root.addWidget(separator, 0)
 
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        main_col = QVBoxLayout()
+        main_col.setSpacing(10)
+
         # 首次設定卡片：只在模型下載進行/失敗時顯示
         self._setup_card = SetupCard(central)
         self._setup_card.retryRequested.connect(self._retry_setup_download)
         self._setup_card.hide()
-        root.addWidget(self._setup_card, 0)
+        main_col.addWidget(self._setup_card, 0)
 
         # 中央舞台：首次見面＝歡迎頁；空佇列＝拖放區撐滿；
         # 有活動工作＝環形進度；全部結束＝收尾
@@ -601,11 +610,11 @@ class MainWindow(QMainWindow):
         self._welcome_stage.startRequested.connect(self._on_setup_start)
         self._welcome_stage.laterRequested.connect(self._on_setup_later)
         self._welcome_stage.hide()
-        root.addWidget(self._welcome_stage, 1)
+        main_col.addWidget(self._welcome_stage, 1)
 
         self._drop_zone = DropZone(central)
         self._drop_zone.filesDropped.connect(self._on_files_dropped)
-        root.addWidget(self._drop_zone, 1)
+        main_col.addWidget(self._drop_zone, 1)
 
         self._stage = QStackedWidget(central)
         self._active_stage = scenes.ActiveStage(central)
@@ -616,10 +625,22 @@ class MainWindow(QMainWindow):
         self._done_stage.retryFailedRequested.connect(self._retry_all_failed)
         self._stage.addWidget(self._done_stage)
         self._stage.hide()
-        root.addWidget(self._stage, 0)
+        main_col.addWidget(self._stage, 1)
+        body.addLayout(main_col, 1)
 
-        # 佇列區段標頭（計數＋清除已完成）＋清單
-        self._queue_header = QWidget(central)
+        # 佇列側欄：標頭（計數＋清除已完成）＋逐檔清單。
+        # 單焦點哲學不變：1 支影片時不出現，批次時才滑出當工作台
+        self._sidebar = QFrame(central)
+        self._sidebar.setObjectName("queueSidebar")
+        self._sidebar.setFixedWidth(_SIDEBAR_WIDTH)
+        self._sidebar.setStyleSheet(
+            "#queueSidebar { border: none; border-left: 1px solid palette(midlight); }"
+        )
+        side = QVBoxLayout(self._sidebar)
+        side.setContentsMargins(12, 0, 0, 0)
+        side.setSpacing(8)
+
+        self._queue_header = QWidget(self._sidebar)
         queue_bar = QHBoxLayout(self._queue_header)
         queue_bar.setContentsMargins(0, 0, 0, 0)
         queue_bar.setSpacing(8)
@@ -635,15 +656,17 @@ class MainWindow(QMainWindow):
         self._clear_button.hide()
         theme.ensure_keyboard_focus(self._cancel_all_button, self._clear_button)
         queue_bar.addWidget(self._clear_button, 0)
-        self._queue_header.hide()
-        root.addWidget(self._queue_header, 0)
+        side.addWidget(self._queue_header, 0)
 
-        self._job_list = JobListPanel(self._model, central)
+        self._job_list = JobListPanel(self._model, self._sidebar)
         self._job_list.removeRequested.connect(self._on_remove_requested)
         self._job_list.cancelRequested.connect(self._on_cancel_requested)
         self._job_list.retryRequested.connect(self._on_retry_requested)
-        self._job_list.hide()
-        root.addWidget(self._job_list, 1)
+        side.addWidget(self._job_list, 1)
+
+        self._sidebar.hide()
+        body.addWidget(self._sidebar, 0)
+        root.addLayout(body, 1)
 
         self.setCentralWidget(central)
         # 佇列非空時 DropZone 不在畫面上，改由整個視窗接受拖入加檔
@@ -696,6 +719,13 @@ class MainWindow(QMainWindow):
         self._settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
         self._settings_action.triggered.connect(lambda: self._open_settings_dialog())
         file_menu.addAction(self._settings_action)
+
+        view_menu = self.menuBar().addMenu("檢視")
+        self._sidebar_action = QAction("佇列側欄", self)
+        self._sidebar_action.setShortcut(QKeySequence("Ctrl+L"))  # macOS 自動映射 ⌘L
+        self._sidebar_action.setCheckable(True)
+        self._sidebar_action.triggered.connect(self._toggle_sidebar)
+        view_menu.addAction(self._sidebar_action)
 
     # ---- Header（任務選項＋引擎狀態＋設定；引擎切換收在設定對話框）----
 
@@ -852,8 +882,7 @@ class MainWindow(QMainWindow):
         items = [self._model.item(row) for row in range(self._model.rowCount())]
         if not items:
             self._stage.hide()
-            self._queue_header.hide()
-            self._job_list.hide()
+            self._update_sidebar(items)
             if (
                 self._needs_first_run_setup()
                 and not self._setup_consent
@@ -910,8 +939,33 @@ class MainWindow(QMainWindow):
         self._queue_count_label.setText(text)
         # 「全部取消」只在有排隊中的工作時出現（單一進行中由場景的取消鈕負責）
         self._cancel_all_button.setVisible(queued_n >= 1)
-        self._queue_header.show()
-        self._job_list.show()
+        self._update_sidebar(items)
+
+    # ---- 佇列側欄（auto：≥2 支才出現；失敗列強制顯示；Ctrl+L 手動切換）----
+
+    def _sidebar_should_show(self, items) -> bool:  # noqa: ANN001
+        if not items:
+            return False
+        # error/cancelled 的逐檔重試（與移除）只存在側欄列上——
+        # DoneStage 只有「重試全部失敗」，cancelled 更是無路可達，強制顯示
+        if any(it.status in ("error", "cancelled") for it in items):
+            return True
+        if self._sidebar_pref == "shown":
+            return True
+        if self._sidebar_pref == "hidden":
+            return False
+        return len(items) >= 2  # auto：單支維持單焦點，批次才出工作台
+
+    def _update_sidebar(self, items) -> None:  # noqa: ANN001
+        visible = self._sidebar_should_show(items)
+        self._sidebar.setVisible(visible)
+        self._sidebar_action.setChecked(visible)
+
+    def _toggle_sidebar(self) -> None:
+        items = [self._model.item(row) for row in range(self._model.rowCount())]
+        self._sidebar_pref = "hidden" if self._sidebar.isVisible() else "shown"
+        self._settings_store.setValue("sidebar", self._sidebar_pref)
+        self._update_sidebar(items)
 
     def _update_clear_button(self) -> None:
         """佇列標頭的「清除已完成」只在有 done 列且仍有活動工作時顯示
