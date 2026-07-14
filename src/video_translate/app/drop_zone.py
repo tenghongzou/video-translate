@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -21,15 +21,24 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QFileDialog, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import FluentIcon, IconWidget, isDarkTheme, qconfig, themeColor
 
+from video_translate.app import theme
 from video_translate.core.types import VIDEO_EXTENSIONS
 
-# 常態虛線邊框色（比舊的 #9a9a9a 對比更高，淺/深底皆達 3:1）
-_BORDER_COLOR = "#767676"
+# 拒絕提示顯示秒數（拖入非影片檔時的次標訊息）
+_HINT_TIMEOUT_MS = 4000
+
+_SUBTITLE_TEXT = "或點擊選擇檔案（⌘O）"
+_REJECT_HINT = "只能加入影片檔（mp4、mkv、mov 等）"
+
+
+def _border_color() -> str:
+    """常態虛線邊框色：對實際落底色（淺 #FFFFFF／深 macOS window ≈#323232）皆達 3:1。"""
+    return "#8C8C8C" if isDarkTheme() else "#767676"
 
 
 def _secondary_text_color() -> str:
     """次要文字灰：依主題挑達對比標準的灰階。"""
-    return "#9E9E9E" if isDarkTheme() else "#595959"
+    return theme.secondary_text_color()
 
 
 def _extract_video_paths(mime) -> list[Path]:
@@ -80,7 +89,7 @@ class DropZone(QWidget):
         self._title_label.setStyleSheet("color: palette(text); background: transparent;")
         layout.addWidget(self._title_label)
 
-        self._subtitle_label = QLabel("或點擊選擇檔案（⌘O）", self)
+        self._subtitle_label = QLabel(_SUBTITLE_TEXT, self)
         self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle_font = QFont(self._subtitle_label.font())
         subtitle_font.setPointSize(13)  # macOS 72dpi 下等效 13px
@@ -88,6 +97,11 @@ class DropZone(QWidget):
         layout.addWidget(self._subtitle_label)
 
         layout.addStretch(1)
+
+        # 拖入被拒絕時的暫時提示，數秒後還原次標
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.timeout.connect(self._restore_subtitle)
 
         self._apply_palette()
         # 主題切換時重染圖示與次標（receiver 銷毀時 Qt 會自動斷線）
@@ -100,6 +114,9 @@ class DropZone(QWidget):
             event.acceptProposedAction()
             self._set_active(True)
         else:
+            # 拒絕拖入不能無聲：說明原因（事件已 ignore 拿不到 leave，靠計時器還原）
+            if event.mimeData().hasUrls():
+                self._show_hint(_REJECT_HINT)
             event.ignore()
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:
@@ -114,9 +131,14 @@ class DropZone(QWidget):
 
     def dropEvent(self, event: QDropEvent) -> None:
         self._set_active(False)
-        paths = _extract_video_paths(event.mimeData())
+        mime = event.mimeData()
+        paths = _extract_video_paths(mime)
         if paths:
             event.acceptProposedAction()
+            # 混合拖入：說明略過了幾個非影片檔，避免「少了檔案」的困惑
+            skipped = sum(1 for url in mime.urls() if url.isLocalFile()) - len(paths)
+            if skipped > 0:
+                self._show_hint(f"已略過 {skipped} 個非影片檔")
             self.filesDropped.emit(paths)
         else:
             event.ignore()
@@ -152,10 +174,23 @@ class DropZone(QWidget):
 
     def _apply_palette(self) -> None:
         """依目前主題重染次標與圖示（初始化與主題切換時呼叫）。"""
+        self._restore_subtitle()
+        self._update_icon()
+
+    def _show_hint(self, text: str) -> None:
+        """次標暫時顯示拒絕原因（錯誤色），_HINT_TIMEOUT_MS 後自動還原。"""
+        self._subtitle_label.setText(text)
+        self._subtitle_label.setStyleSheet(
+            f"color: {theme.status_color('error')}; background: transparent;"
+        )
+        self._hint_timer.start(_HINT_TIMEOUT_MS)
+
+    def _restore_subtitle(self) -> None:
+        self._hint_timer.stop()
+        self._subtitle_label.setText(_SUBTITLE_TEXT)
         self._subtitle_label.setStyleSheet(
             f"color: {_secondary_text_color()}; background: transparent;"
         )
-        self._update_icon()
 
     def _update_icon(self) -> None:
         """圖示顏色：drag-over / 聚焦時用主題色，常態跟隨次要文字色。"""
@@ -189,7 +224,7 @@ class DropZone(QWidget):
             pen.setWidth(2)
             pen.setStyle(Qt.PenStyle.SolidLine)
         else:
-            pen = QPen(QColor(_BORDER_COLOR))
+            pen = QPen(QColor(_border_color()))
             pen.setWidth(2)
             pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)

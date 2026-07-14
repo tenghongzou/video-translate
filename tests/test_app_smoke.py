@@ -489,3 +489,131 @@ def test_worker_skips_removed_queued_job(qapp, monkeypatch, tmp_path) -> None:
     assert cancelled == [1]
     assert finished == [2]
     assert ran == ["b.mp4"]  # 被移除的 a.mp4 不會進 pipeline
+
+
+# ---- Phase 0：首次設定卡片（中文直通不下載）與佇列列/拖放區補強 ----
+
+
+def test_setup_card_skipped_for_chinese_source(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """來源語言=中文時不顯示首次設定卡片（zh 直通不觸發下載，卡片會永遠卡在準備中）。"""
+    from video_translate.app import settings_dialog
+    from video_translate.app.main_window import MainWindow
+    from video_translate.core import model_store
+
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: False)
+    # 保險：就算健康結果在測試期間送達也不會真的下載
+    monkeypatch.setattr(
+        model_store,
+        "download_gguf",
+        lambda *a, **k: (_ for _ in ()).throw(model_store.DownloadCancelled()),
+    )
+
+    s = settings_dialog.open_settings()
+    s.setValue("source_lang", "zh")
+    s.sync()
+
+    window = MainWindow()
+    assert window._setup_card.isHidden()  # 中文直通：不顯示下載卡片
+    window.close()
+    qapp.processEvents()
+
+    # 對照組：語言=自動偵測且模型缺失 → 卡片在開窗時就顯示
+    s = settings_dialog.open_settings()
+    s.setValue("source_lang", "auto")
+    s.sync()
+    window = MainWindow()
+    assert not window._setup_card.isHidden()
+    window.close()
+    qapp.processEvents()
+
+
+def test_lang_switch_from_zh_reruns_health_check(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """引擎未就緒時從「中文」切到其他語言 → 補跑健康檢查（會依結果觸發下載）。"""
+    from video_translate.app import settings_dialog
+    from video_translate.app.main_window import LANG_OPTIONS, MainWindow
+    from video_translate.core import model_store
+
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: False)
+    monkeypatch.setattr(
+        model_store,
+        "download_gguf",
+        lambda *a, **k: (_ for _ in ()).throw(model_store.DownloadCancelled()),
+    )
+    s = settings_dialog.open_settings()
+    s.setValue("source_lang", "zh")
+    s.sync()
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    window._last_health_ok = False  # 模擬「引擎未就緒」的健康結果已到
+    ja_idx = next(i for i, (v, _) in enumerate(LANG_OPTIONS) if v == "ja")
+    window._lang_combo.setCurrentIndex(ja_idx)
+    qapp.processEvents()
+    assert window._health_label.text().startswith("檢查引擎")
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_cancelled_row_has_remove_button(qapp, temp_settings, fake_keyring) -> None:
+    """cancelled 列同時給「重試」與「移除」；移除 cancelled 列不進 worker 略過集合。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    (job_id,) = window._model.add_jobs([Job(video_path=Path("a.mp4"))])
+    window._model.set_status(job_id, "cancelled")
+    qapp.processEvents()
+
+    row = window._job_list._rows[0]
+    assert row._retry_button.isVisible()
+    assert row._remove_button.isVisible()
+
+    window._on_remove_requested(job_id)
+    qapp.processEvents()
+    assert window._model.rowCount() == 0
+    assert window._worker._cancelled_ids == set()  # 已結束的 id 不殘留在略過集合
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_drop_zone_rejects_non_video_with_hint(qapp) -> None:
+    """拖入非影片檔：事件被拒且次標顯示原因，還原後回到預設文案。"""
+    from PySide6.QtCore import QMimeData, QPoint, QUrl
+    from PySide6.QtGui import QDragEnterEvent
+    from PySide6.QtCore import Qt
+
+    from video_translate.app import drop_zone as drop_zone_mod
+    from video_translate.app.drop_zone import DropZone
+
+    zone = DropZone()
+    zone.show()
+    qapp.processEvents()
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile("/tmp/readme.txt")])
+    event = QDragEnterEvent(
+        QPoint(10, 10),
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    zone.dragEnterEvent(event)
+    assert not event.isAccepted()
+    assert zone._subtitle_label.text() == drop_zone_mod._REJECT_HINT
+
+    zone._restore_subtitle()
+    assert zone._subtitle_label.text() == drop_zone_mod._SUBTITLE_TEXT
+
+    zone.close()
+    qapp.processEvents()

@@ -72,10 +72,27 @@ QFrame#jobRow {{
 """
 
 
-def detail_text_color(status: str) -> str:
-    """卡片次要文字（階段/錯誤詳情）用色：error 用狀態錯誤色，其餘用達標次要灰。"""
+def secondary_text_color() -> str:
+    """次要文字灰：依主題挑達 WCAG 4.5:1 對比的灰階（淺 7.0:1／深 6.2:1）。"""
     from qfluentwidgets import isDarkTheme
 
+    return "#9E9E9E" if isDarkTheme() else "#595959"
+
+
+def detail_text_color(status: str) -> str:
+    """卡片次要文字（階段/錯誤詳情）用色：error 用狀態錯誤色，其餘用達標次要灰。"""
     if status == "error":
         return status_color("error")
-    return "#9E9E9E" if isDarkTheme() else "#595959"
+    return secondary_text_color()
+
+
+def ensure_keyboard_focus(*widgets) -> None:  # noqa: ANN002
+    """互動元件明確設 StrongFocus。
+
+    macOS 系統「鍵盤導覽」關閉（預設）時，原生樣式會讓 Tab 跳過按鈕類元件；
+    明確宣告 StrongFocus 才能保證純鍵盤可達（WCAG 2.1.1）。
+    """
+    from PySide6.QtCore import Qt
+
+    for widget in widgets:
+        widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

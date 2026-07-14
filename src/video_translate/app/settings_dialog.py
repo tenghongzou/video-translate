@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import ComboBox, LineEdit, PasswordLineEdit, PrimaryPushButton, PushButton
 
+from video_translate.app import theme
 from video_translate.core.types import EngineSettings
 
 SETTINGS_ORG = "VideoTranslate"
@@ -101,7 +102,8 @@ class SettingsDialog(QDialog):
         self._whisper_combo.addItems(WHISPER_MODELS)
         asr_form.addRow("Whisper 模型：", self._whisper_combo)
         hint = QLabel("模型越大越準確，但速度越慢、越吃資源。", asr_group)
-        hint.setStyleSheet("color: palette(mid);")
+        # palette(mid) 對比僅約 2.5:1，改用達標次要灰（WCAG 1.4.3）
+        hint.setStyleSheet(f"color: {theme.secondary_text_color()};")
         asr_form.addRow("", hint)
         root.addWidget(asr_group)
 
@@ -169,6 +171,21 @@ class SettingsDialog(QDialog):
         self._save_button.clicked.connect(self._on_save)
         buttons.addWidget(self._save_button)
         root.addLayout(buttons)
+
+        # macOS 鍵盤導覽關閉時 Tab 會跳過按鈕/下拉，一律明確宣告可聚焦
+        theme.ensure_keyboard_focus(
+            self._whisper_combo,
+            self._local_url_edit,
+            self._local_model_edit,
+            self._claude_model_edit,
+            self._api_key_edit,
+            self._cli_model_combo,
+            browse_button,
+            clear_button,
+            self._format_combo,
+            cancel_button,
+            self._save_button,
+        )
 
         self._load()
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import queue
 import subprocess
 import sys
@@ -37,8 +38,9 @@ def _contains_cjk(text: str) -> bool:
 def humanize_error(exc: Exception) -> str:
     """把技術例外轉成使用者看得懂的中文訊息。
 
-    - httpx 連線/逾時類 → 提示檢查網路
+    - httpx 連線/逾時類 → 提示檢查網路；HTTP 狀態錯誤 → 提示稍後重試
     - anthropic 的 AuthenticationError（用類名比對，避免 import anthropic）→ 提示設定 API Key
+    - 常見 OSError（磁碟滿、權限、找不到檔案）→ 對應中文說明
     - 訊息本身已是中文 → 原樣回傳
     - 其他 → 加「處理失敗：」前綴，保留原始訊息
     """
@@ -47,8 +49,17 @@ def humanize_error(exc: Exception) -> str:
     # httpx 的 ConnectError/ConnectTimeout/ReadTimeout… 都繼承 TransportError
     if module.startswith("httpx") and "TransportError" in mro_names:
         return "無法連上翻譯服務，請檢查網路後重試"
+    if module.startswith("httpx") and "HTTPStatusError" in mro_names:
+        return "翻譯服務暫時無法使用，請稍後重試"
     if "AuthenticationError" in mro_names:
         return "Claude API Key 無效或未設定，請到設定填入"
+    if isinstance(exc, PermissionError):
+        return "沒有存取檔案的權限，請確認檔案與資料夾可讀寫"
+    if isinstance(exc, FileNotFoundError):
+        missing = exc.filename or str(exc)
+        return f"找不到檔案：{missing}"
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "磁碟空間不足，請清出空間後重試"
     message = str(exc)
     if _contains_cjk(message):
         return message
@@ -231,7 +242,7 @@ class ModelPullWorker(QThread):
         if not ollama.is_ollama(base) or ollama.has_model(base, model):
             self.done.emit(False, "")
             return
-        self.progress.emit(f"⬇️ 偵測到 Ollama，自動下載模型 {model}…")
+        self.progress.emit(f"偵測到 Ollama，自動下載模型 {model}…")
         try:
             ollama.pull_model(
                 base,
@@ -249,7 +260,7 @@ class ModelPullWorker(QThread):
             self.done.emit(True, f"模型 {model} 下載完成")
 
     def _on_pull_progress(self, status: str, completed: int | None, total: int | None) -> None:
-        text = f"⬇️ 下載模型 {self._settings.local_model}：" + ollama.format_progress(
+        text = f"下載模型 {self._settings.local_model}：" + ollama.format_progress(
             status, completed, total
         )
         if text != self._last_text:  # pull 事件很密，相同文字不重複 emit
@@ -279,7 +290,7 @@ class GgufDownloadWorker(QThread):
         if model_store.has_gguf(filename):
             self.done.emit(False, "")
             return
-        self.progress.emit(f"⬇️ 下載內置模型 {filename}…")
+        self.progress.emit(f"下載內置模型 {filename}…")
         try:
             model_store.download_gguf(
                 self._settings.embedded_repo,
@@ -303,12 +314,12 @@ class GgufDownloadWorker(QThread):
                 return
             self._last_percent = percent
             text = (
-                f"⬇️ 下載內置模型 {self._settings.embedded_filename}："
+                f"下載內置模型 {self._settings.embedded_filename}："
                 f"{percent}%（{model_store.format_size(downloaded)} / {model_store.format_size(total)}）"
             )
         else:  # 總大小未知：只顯示已下載大小
             text = (
-                f"⬇️ 下載內置模型 {self._settings.embedded_filename}："
+                f"下載內置模型 {self._settings.embedded_filename}："
                 f"{model_store.format_size(downloaded)}"
             )
         if text != self._last_text:
