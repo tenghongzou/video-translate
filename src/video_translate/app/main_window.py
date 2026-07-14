@@ -40,6 +40,7 @@ LANG_OPTIONS: list[tuple[str, str]] = [
     ("auto", "自動偵測"),
     ("ja", "日文"),
     ("en", "英文"),
+    ("zh", "中文（不翻譯，僅轉繁中）"),
 ]
 
 
@@ -412,7 +413,8 @@ class MainWindow(QMainWindow):
             return  # 過期結果（使用者已切換引擎）
         icon = "✅" if ok else "⚠️"
         self._health_label.setText(f"{icon} {engine_label}：{message}")
-        if not ok and self._current_engine() == "local":
+        # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型
+        if not ok and self._current_engine() == "local" and self._current_lang() != "zh":
             self._maybe_auto_pull()
 
     # ---- Ollama 自動下載模型 ----

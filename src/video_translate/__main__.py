@@ -21,10 +21,13 @@ def _print_progress(stage: str, done: int, total: int, detail: str) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-translate",
-        description="影片自動字幕翻譯：日/英語音 → 台灣繁體中文 SRT/VTT",
+        description="影片自動字幕翻譯：日/英語音 → 台灣繁體中文 SRT/VTT；中文影片免翻譯直接輸出繁中字幕",
     )
     parser.add_argument("video", type=Path, help="輸入影片檔")
-    parser.add_argument("--source", choices=["auto", "ja", "en"], default="auto")
+    parser.add_argument(
+        "--source", choices=["auto", "ja", "en", "zh"], default="auto",
+        help="來源語言；zh＝中文影片，不翻譯僅轉台灣繁體",
+    )
     parser.add_argument(
         "--engine", choices=["local", "claude", "claude-cli"], default="local",
         help="claude-cli 走本機 Claude Code 訂閱，不需 API key",

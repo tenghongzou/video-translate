@@ -35,7 +35,7 @@ class Segment:
 @dataclass
 class Job:
     video_path: Path
-    source_lang: str = "auto"  # "ja" | "en" | "auto"
+    source_lang: str = "auto"  # "ja" | "en" | "zh" | "auto"（zh 免翻譯，僅轉台灣繁體）
     engine: str = "local"  # "local" | "claude" | "claude-cli"
     bilingual: bool = False
     burn_in: bool = False  # True → 額外輸出燒錄字幕的影片（同名 .zh-TW.mp4）
