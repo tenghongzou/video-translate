@@ -45,6 +45,20 @@ def clean_response(text: str) -> str:
     return out
 
 
+# 譯文長度上限：max(80, 倍數 × 原文長)。逐段模型拿到破碎輸入（如句尾
+# 碎片「translation.」）會離題寫解釋長文，爆長輸出一律視為離題
+_MAX_GROWTH = 4
+
+
+def sanitize_translation(raw: str, source: str) -> str:
+    """清理模型回應並防離題：摺疊換行（字幕必須單行）、
+    空回應或爆長輸出一律退回原文。"""
+    cleaned = " ".join(clean_response(raw).split())
+    if not cleaned or len(cleaned) > max(80, _MAX_GROWTH * len(source)):
+        return source
+    return cleaned
+
+
 class LocalEngine(TranslationEngine):
     """走 {base_url}/chat/completions 的本地翻譯引擎。"""
 
@@ -81,8 +95,7 @@ class LocalEngine(TranslationEngine):
                 if attempt < _MAX_RETRIES:
                     time.sleep(2**attempt)  # 1s、2s
                 continue
-            cleaned = clean_response(content)
-            return cleaned if cleaned else line  # 空回應以原文 fallback
+            return sanitize_translation(content, line)  # 空回應/離題以原文 fallback
         raise TranslationError(
             f"本地引擎翻譯失敗（{self._settings.local_base_url}）：{last_error}"
         ) from last_error

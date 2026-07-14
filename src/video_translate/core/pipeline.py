@@ -1,12 +1,14 @@
-"""管線總指揮：extract → transcribe → segment → translate → verify → write。"""
+"""管線總指揮：transcribe → segment → translate → verify → write。
+
+音訊解碼由 faster-whisper 內建的 PyAV 直接處理（影片檔進、16kHz 波形出），
+不需要外部 ffmpeg；只有燒錄字幕（burn.py）需要系統 ffmpeg。
+"""
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 from . import asr, segmenter
-from .audio import extract_audio
 from .burn import burn_skip_reason, burn_subtitles
 from .glossary import load_glossary
 from .subtitle import write_srt, write_vtt
@@ -103,24 +105,16 @@ def run(
     # ⓪ 術語表（可選）
     glossary = load_glossary(job.glossary_path) if job.glossary_path is not None else None
 
-    # ① 抽取音訊
-    with tempfile.TemporaryDirectory(prefix="video-translate-") as tmp:
-        wav = Path(tmp) / "audio.wav"
-        on_progress("extract", 0, 1, job.video_path.name)
-        extract_audio(job.video_path, wav)
-        on_progress("extract", 1, 1, str(wav))
-        _check_cancel(should_cancel)
+    # ① 語音辨識（PyAV 直接解碼影片，不經 wav 中繼檔）
+    on_progress("transcribe", 0, 0, "載入模型…")
+    segments, detected_lang = asr.transcribe(
+        job.video_path, job.source_lang, settings, on_progress, should_cancel
+    )
 
-        # ② 語音辨識
-        on_progress("transcribe", 0, 0, "載入模型…")
-        segments, detected_lang = asr.transcribe(
-            wav, job.source_lang, settings, on_progress, should_cancel
-        )
-
-    # ③ 分段整理
+    # ② 分段整理
     segments = segmenter.prepare(segments)
 
-    # ④⑤ 翻譯＋繁中保證（中文影片免翻譯，直接轉台灣繁體）
+    # ③④ 翻譯＋繁中保證（中文影片免翻譯，直接轉台灣繁體）
     source_lang = detected_lang if job.source_lang == "auto" else job.source_lang
     if is_chinese(source_lang):
         on_progress("translate", len(segments), len(segments), "中文影片，略過翻譯")
@@ -134,14 +128,14 @@ def run(
         on_progress("verify", 0, len(segments), "")
         _verify(segments, source_lang, engine, on_progress, should_cancel, glossary)
 
-    # ⑥ 輸出字幕（依副檔名選擇 writer）
+    # ⑤ 輸出字幕（依副檔名選擇 writer）
     out = job.resolved_output_path()
     writer = write_vtt if out.suffix == ".vtt" else write_srt
     on_progress("write", 0, 1, str(out))
     writer(segments, out, bilingual=job.bilingual)
     on_progress("write", 1, 1, str(out))
 
-    # ⑦ 燒錄字幕（可選；回傳值維持字幕路徑）
+    # ⑥ 燒錄字幕（可選；此步需要系統 ffmpeg）
     if job.burn_in:
         reason = burn_skip_reason(out)
         if reason is not None:

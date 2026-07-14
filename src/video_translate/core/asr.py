@@ -29,21 +29,43 @@ def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> li
     return list(range(0, total_samples, chunk))
 
 
+def decode_media(media: Path):
+    """解碼影音檔為 16kHz mono 波形；錯誤一律轉成含檔名的人話訊息。
+
+    沒有音軌的影片（如未開麥克風的螢幕錄影）在 decode_audio 內
+    會炸出隱晦的 IndexError（tuple index out of range），先驗再解。
+    """
+    import av
+    from faster_whisper.audio import decode_audio
+
+    try:
+        with av.open(str(media), metadata_errors="ignore") as container:
+            has_audio = bool(container.streams.audio)
+    except Exception as exc:  # noqa: BLE001 - av 例外型別繁雜
+        raise RuntimeError(f"無法開啟影音檔 {media.name}：{exc}") from exc
+    if not has_audio:
+        raise RuntimeError(f"{media.name} 沒有音軌，無法辨識語音")
+    try:
+        return decode_audio(str(media), sampling_rate=_SAMPLE_RATE)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"解碼 {media.name} 音訊失敗：{exc}") from exc
+
+
 def transcribe(
-    wav: Path,
+    media: Path,
     source_lang: str,
     settings: EngineSettings,
     on_progress: ProgressCallback,
     should_cancel: CancelCheck | None = None,
 ) -> tuple[list[Segment], str]:
-    """辨識音檔，回傳 (segments, 偵測到的語言碼)。
+    """辨識影音檔，回傳 (segments, 偵測到的語言碼)。
 
-    source_lang == "auto" 時交由 whisper 自動偵測（以第一個有內容的塊為準，
-    之後鎖定該語言，避免無語音塊誤判）。
+    media 可以是影片或音檔——解碼走 faster-whisper 內建的 PyAV，
+    不需要外部 ffmpeg。source_lang == "auto" 時交由 whisper 自動偵測
+    （以第一個有內容的塊為準，之後鎖定該語言，避免無語音塊誤判）。
     """
     # lazy import：避免測試環境載入模型
     from faster_whisper import WhisperModel
-    from faster_whisper.audio import decode_audio
 
     model = WhisperModel(
         settings.whisper_model,
@@ -53,7 +75,8 @@ def transcribe(
     )
     language = None if source_lang == "auto" else source_lang
 
-    audio = decode_audio(str(wav), sampling_rate=_SAMPLE_RATE)
+    on_progress("transcribe", 0, 0, "解碼音訊…")
+    audio = decode_media(media)
     duration = int(len(audio) / _SAMPLE_RATE)
 
     segments: list[Segment] = []

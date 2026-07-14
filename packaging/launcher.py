@@ -3,10 +3,14 @@
 `VideoTranslate --self-check`：不啟動 GUI，僅驗證打包後關鍵相依可正常
 import（opencc 字典、faster-whisper、ctranslate2、PySide6/qfluentwidgets、
 PyAV），成功印出 OK 後退出——作為打包產物的永久診斷功能。
+
+`VideoTranslate --cli <args...>`：走 CLI 進入點跑完整 pipeline，
+不開 GUI——可在終端機直接測試打包產物的字幕流程。
 """
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
 
@@ -66,8 +70,19 @@ def _self_check() -> int:
 
 
 if __name__ == "__main__":
+    # 凍結後相依若 spawn 子行程，子行程會重新執行本進入點——
+    # 沒有這行就會多開一個 GUI 視窗並互等卡死
+    multiprocessing.freeze_support()
+
     if "--self-check" in sys.argv[1:]:
         sys.exit(_self_check())
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--cli":
+        from video_translate.__main__ import main as cli_main
+
+        sys.argv = [sys.argv[0], *sys.argv[2:]]
+        cli_main()
+        sys.exit(0)
 
     from video_translate.app.main import main
 
