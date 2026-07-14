@@ -121,24 +121,33 @@ def transcribe(
     # lazy import：避免測試環境載入模型
     from faster_whisper import WhisperModel
 
+    def _check_cancel() -> None:
+        if should_cancel is not None and should_cancel():
+            raise JobCancelled()
+
+    # 模型載入（GPU 初始化可達十數秒）與解碼本身無法中斷，
+    # 在各階段邊界檢查取消：已取消就別再開始下一段昂貴工作
+    _check_cancel()
     model_ref = _resolve_model(settings.whisper_model, on_progress, should_cancel)
+    _check_cancel()
     model = WhisperModel(
         model_ref,
         device="auto",
         compute_type="auto",
         download_root=_model_dir(),
     )
+    _check_cancel()
     language = None if source_lang == "auto" else source_lang
 
     on_progress("transcribe", 0, 0, "解碼音訊…")
     audio = decode_media(media)
+    _check_cancel()
     duration = int(len(audio) / _SAMPLE_RATE)
 
     segments: list[Segment] = []
     detected: str | None = language
     for start_sample in chunk_offsets(len(audio)):
-        if should_cancel is not None and should_cancel():
-            raise JobCancelled()
+        _check_cancel()
         offset = start_sample / _SAMPLE_RATE
         chunk = audio[start_sample : start_sample + _CHUNK_SECONDS * _SAMPLE_RATE]
         raw_segments, info = model.transcribe(
@@ -150,8 +159,7 @@ def transcribe(
         )
         chunk_has_speech = False
         for seg in raw_segments:
-            if should_cancel is not None and should_cancel():
-                raise JobCancelled()
+            _check_cancel()
             chunk_has_speech = True
             segments.append(
                 Segment(start=offset + seg.start, end=offset + seg.end, text=seg.text)

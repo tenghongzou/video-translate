@@ -32,6 +32,23 @@ def test_chunk_offsets_empty():
     assert chunk_offsets(0) == []
 
 
+def test_transcribe_cancelled_before_model_load(tmp_path, monkeypatch):
+    """已取消的工作不得開始載模型（載入無法中斷，關窗收尾就靠這裡快跑）。"""
+    from video_translate.core.types import EngineSettings, JobCancelled
+
+    monkeypatch.setattr(
+        asr, "_resolve_model", lambda *a: pytest.fail("已取消仍嘗試解析/載入模型")
+    )
+    with pytest.raises(JobCancelled):
+        asr.transcribe(
+            tmp_path / "x.mp4",
+            "ja",
+            EngineSettings(),
+            lambda *a: None,
+            should_cancel=lambda: True,
+        )
+
+
 class TestDecodeMedia:
     def test_valid_wav_decodes(self, tmp_path):
         path = tmp_path / "tone.wav"
