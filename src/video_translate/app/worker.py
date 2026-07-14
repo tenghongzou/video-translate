@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 
-from video_translate.core import ollama, pipeline
+from video_translate.core import model_store, ollama, pipeline
 from video_translate.core.translator import create_engine
 from video_translate.core.types import EngineSettings, Job, JobCancelled
 
@@ -168,5 +168,64 @@ class ModelPullWorker(QThread):
             status, completed, total
         )
         if text != self._last_text:  # pull 事件很密，相同文字不重複 emit
+            self._last_text = text
+            self.progress.emit(text)
+
+
+class GgufDownloadWorker(QThread):
+    """內置引擎缺 GGUF 模型時，自動從 Hugging Face 下載並回報進度。"""
+
+    progress = Signal(str)  # 給狀態列的顯示文字
+    done = Signal(bool, str)  # (downloaded, message)；downloaded=False 且 message 為空＝不適用/取消
+
+    def __init__(self, settings: EngineSettings, parent=None) -> None:  # noqa: ANN001
+        super().__init__(parent)
+        self._settings = settings
+        self._cancelled = False
+        self._last_text = ""
+        self._last_percent = -1
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        filename = self._settings.embedded_filename
+        # 模型已存在 → 不動作，保留原健康訊息
+        if model_store.has_gguf(filename):
+            self.done.emit(False, "")
+            return
+        self.progress.emit(f"⬇️ 下載內置模型 {filename}…")
+        try:
+            model_store.download_gguf(
+                self._settings.embedded_repo,
+                filename,
+                on_progress=self._on_download_progress,
+                should_cancel=lambda: self._cancelled,
+            )
+        except model_store.DownloadCancelled:
+            self.done.emit(False, "")
+        except model_store.DownloadError as exc:
+            self.done.emit(False, f"下載內置模型失敗：{exc}")
+        else:
+            self.done.emit(True, f"模型 {filename} 下載完成")
+
+    def _on_download_progress(self, downloaded: int, total: int | None) -> None:
+        # 進度事件非常密集（每個 chunk 一次）：有總大小時先以整數百分比粗篩，
+        # 再比照 ModelPullWorker 做文字去重，避免灌爆 signal 佇列
+        if total:
+            percent = downloaded * 100 // total
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            text = (
+                f"⬇️ 下載內置模型 {self._settings.embedded_filename}："
+                f"{percent}%（{model_store.format_size(downloaded)} / {model_store.format_size(total)}）"
+            )
+        else:  # 總大小未知：只顯示已下載大小
+            text = (
+                f"⬇️ 下載內置模型 {self._settings.embedded_filename}："
+                f"{model_store.format_size(downloaded)}"
+            )
+        if text != self._last_text:
             self._last_text = text
             self.progress.emit(text)

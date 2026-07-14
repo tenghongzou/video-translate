@@ -29,8 +29,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="來源語言；zh＝中文影片，不翻譯僅轉台灣繁體",
     )
     parser.add_argument(
-        "--engine", choices=["local", "claude", "claude-cli"], default="local",
-        help="claude-cli 走本機 Claude Code 訂閱，不需 API key",
+        "--engine", choices=["embedded", "local", "claude", "claude-cli"], default="embedded",
+        help="embedded=內置引擎，免安裝 Ollama（首次使用自動下載 4.3 GB 模型）；"
+        "claude-cli 走本機 Claude Code 訂閱，不需 API key",
     )
     parser.add_argument("--bilingual", action="store_true", help="輸出雙語字幕（譯文+原文）")
     parser.add_argument("--burn-in", action="store_true", help="額外輸出燒錄字幕的影片（同名 .zh-TW.mp4）")
@@ -43,6 +44,45 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude-cli-model", default=None, help="claude -p 的模型（haiku/sonnet/opus）")
     parser.add_argument("--whisper-model", default=None)
     return parser
+
+
+def _ensure_embedded_model(settings: EngineSettings) -> None:
+    """內置引擎的 GGUF 模型未下載時先下載，進度以單行覆寫印到 stderr。
+
+    model_store 延遲到此才 import，避免拖慢 --help 等不需要它的路徑。
+    """
+    from .core import model_store
+
+    if model_store.has_gguf(settings.embedded_filename):
+        return
+
+    def _on_progress(done: int, total: int | None) -> None:
+        if total:
+            pct = done * 100 // total
+            line = (
+                f"[下載模型] {pct}% "
+                f"{model_store.format_size(done)} / {model_store.format_size(total)}"
+            )
+        else:
+            # 總大小未知時只顯示已下載量
+            line = f"[下載模型] {model_store.format_size(done)}"
+        sys.stderr.write(f"\r\x1b[K{line}")
+        sys.stderr.flush()
+
+    sys.stderr.write(
+        f"首次使用內置引擎，下載模型 {settings.embedded_repo} / {settings.embedded_filename}\n"
+    )
+    try:
+        model_store.download_gguf(
+            settings.embedded_repo, settings.embedded_filename, on_progress=_on_progress
+        )
+    except KeyboardInterrupt:
+        sys.stderr.write("\n已取消\n")
+        sys.exit(130)
+    except model_store.DownloadError as exc:
+        sys.stderr.write(f"\n模型下載失敗：{exc}\n")
+        sys.exit(1)
+    sys.stderr.write("\n")
 
 
 def main() -> None:
@@ -74,6 +114,10 @@ def main() -> None:
         output_path=output_path,
         glossary_path=args.glossary,
     )
+
+    # 內置引擎首次使用需先下載 GGUF 模型
+    if args.engine == "embedded":
+        _ensure_embedded_model(settings)
 
     try:
         out = pipeline.run(job, settings, _print_progress)

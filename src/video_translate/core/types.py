@@ -59,3 +59,6 @@ class EngineSettings:
     claude_api_key: str | None = None  # None → 交由 anthropic SDK 環境解析
     claude_cli_model: str = "haiku"  # claude -p 的 --model（haiku/sonnet/opus 或完整 ID）
     whisper_model: str = "large-v3"
+    # 內置引擎：llama-cpp-python 直接載入 GGUF，免安裝 Ollama
+    embedded_repo: str = "mradermacher/Hunyuan-MT-7B-GGUF"
+    embedded_filename: str = "Hunyuan-MT-7B.Q4_K_M.gguf"

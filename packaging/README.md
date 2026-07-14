@@ -32,13 +32,16 @@ QT_QPA_PLATFORM=offscreen dist/VideoTranslate.app/Contents/MacOS/VideoTranslate
   - `collect_data_files("qfluentwidgets")`：1.11.x 資源已編進 `_rc/resource.py`
     （隨 PYZ 收），此呼叫目前為空但保留相容
   - `collect_dynamic_libs("ctranslate2")`：libctranslate2 dylib
+  - `collect_dynamic_libs("llama_cpp")` + `collect_data_files("llama_cpp")`：
+    內置翻譯引擎（embedded）的 libllama/libggml 系 dylib 與資源檔
 - PySide6 瘦身：excludes 排掉 QtWebEngine/Qt3D/QtQuick/QtCharts/QtMultimedia
   等；另在 Analysis 後修剪 Qt plugin 連帶拖進的 QtVirtualKeyboard/QtQml/
   QtQuick/QtPdf framework（virtualkeyboard 輸入法 plugin 與 qpdf 圖片
   plugin，本 App 用不到）。**QtSvg/QtXml 是 qfluentwidgets 的硬相依，不可排除。**
 - **ffmpeg 不打包**：執行期偵測 PATH，找不到時 App 內已有安裝引導
   （`brew install ffmpeg`）。
-- whisper 模型不打包：首次執行下載至 platformdirs 資料目錄。
+- whisper 模型與 embedded 引擎的 GGUF 模型皆不打包：首次執行下載至
+  platformdirs 資料目錄。
 
 ## 已知限制
 
