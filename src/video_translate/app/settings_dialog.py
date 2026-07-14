@@ -32,6 +32,15 @@ WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3"]
 CLAUDE_CLI_MODELS = ["haiku", "sonnet", "opus"]
 OUTPUT_FORMATS = ["srt", "vtt"]
 
+# (內部值, 顯示文字)——預設 embedded 對一般使用者是唯一正解，
+# 引擎切換屬進階決策，收在設定而不佔主畫面（uiux-redesign-v2 Phase 2）
+ENGINE_OPTIONS: list[tuple[str, str]] = [
+    ("embedded", "內置引擎（免安裝）"),
+    ("local", "本地 Hunyuan"),
+    ("claude", "Claude API"),
+    ("claude-cli", "Claude CLI（免 API key）"),
+]
+
 
 def open_settings() -> QSettings:
     """開啟共用 QSettings 命名空間（測試可 monkeypatch 此函式）。"""
@@ -96,6 +105,19 @@ class SettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(10)
+
+        # ---- 翻譯引擎 ----
+        engine_group = QGroupBox("翻譯引擎", self)
+        engine_form = QFormLayout(engine_group)
+        self._engine_combo = QComboBox(engine_group)
+        for _, label in ENGINE_OPTIONS:
+            self._engine_combo.addItem(label)
+        self._engine_combo.setAccessibleName("翻譯引擎")
+        engine_form.addRow("引擎：", self._engine_combo)
+        engine_hint = QLabel("預設的內置引擎免安裝即可用；其他選項需自行架設或申請。", engine_group)
+        engine_hint.setStyleSheet(f"color: {theme.secondary_text_color()};")
+        engine_form.addRow("", engine_hint)
+        root.addWidget(engine_group)
 
         # ---- 語音辨識 ----
         asr_group = QGroupBox("語音辨識", self)
@@ -178,6 +200,7 @@ class SettingsDialog(QDialog):
 
         # macOS 鍵盤導覽關閉時 Tab 會跳過按鈕/下拉，一律明確宣告可聚焦
         theme.ensure_keyboard_focus(
+            self._engine_combo,
             self._whisper_combo,
             self._local_url_edit,
             self._local_model_edit,
@@ -199,6 +222,10 @@ class SettingsDialog(QDialog):
         s = open_settings()
         d = EngineSettings()
 
+        engine = str(s.value("engine", "embedded"))
+        engine_idx = next((i for i, (v, _) in enumerate(ENGINE_OPTIONS) if v == engine), 0)
+        self._engine_combo.setCurrentIndex(engine_idx)
+
         whisper = str(s.value("whisper_model", d.whisper_model))
         idx = WHISPER_MODELS.index(whisper) if whisper in WHISPER_MODELS else len(WHISPER_MODELS) - 1
         self._whisper_combo.setCurrentIndex(idx)
@@ -219,6 +246,7 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         d = EngineSettings()
         s = open_settings()
+        s.setValue("engine", ENGINE_OPTIONS[self._engine_combo.currentIndex()][0])
         s.setValue("whisper_model", WHISPER_MODELS[self._whisper_combo.currentIndex()])
         s.setValue("local_base_url", self._local_url_edit.text().strip() or d.local_base_url)
         s.setValue("local_model", self._local_model_edit.text().strip() or d.local_model)

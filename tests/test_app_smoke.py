@@ -351,26 +351,69 @@ def test_confirm_close_no_active_jobs_skips_dialog(qapp, temp_settings, fake_key
 # ---- 空狀態切換 / 清除鈕條件顯示 / 選單 / 標題進度 ----
 
 
-def test_empty_state_toggle(qapp, temp_settings, fake_keyring) -> None:
-    """空佇列：清單隱藏、DropZone 撐滿；有列：DropZone 縮回 140px 上限。"""
+def test_scene_switching(qapp, temp_settings, fake_keyring) -> None:
+    """場景狀態機：空＝拖放區；有活動＝ActiveStage；全部結束＝DoneStage。"""
     from video_translate.app.main_window import MainWindow
 
     window = MainWindow()
     window.show()
     qapp.processEvents()
 
+    # 空佇列：拖放區撐滿，舞台與清單隱藏
+    assert window._drop_zone.isVisible()
+    assert not window._stage.isVisible()
     assert not window._job_list.isVisible()
-    assert window._drop_zone.maximumHeight() > 140
 
-    ids = window._model.add_jobs([Job(video_path=Path("a.mp4"))])
+    # 加入工作 → ActiveStage（環形進度）＋佇列清單
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "ab"])
+    window._model.set_status(ids[0], "running")
+    window._model.update_progress(ids[0], "translate", 30, 100, "")
     qapp.processEvents()
+    assert not window._drop_zone.isVisible()
+    assert window._stage.currentWidget() is window._active_stage
     assert window._job_list.isVisible()
-    assert window._drop_zone.maximumHeight() == 140
+    assert window._active_stage._ring.percent() > 0
+    assert "另有 1 支排隊中" in window._active_stage._summary_label.text()
+    assert "佇列 2 支" in window._queue_count_label.text()
 
-    window._model.remove_job(ids[0])
+    # 全部結束（1 完成 1 失敗）→ DoneStage 顯示部分失敗與重試入口
+    window._model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
+    window._model.set_status(ids[1], "error", error_message="boom")
     qapp.processEvents()
-    assert not window._job_list.isVisible()
-    assert window._drop_zone.maximumHeight() > 140
+    assert window._stage.currentWidget() is window._done_stage
+    assert "部分失敗" in window._done_stage._title_label.text()
+    assert window._done_stage._retry_button.isVisible()
+
+    # 「重試全部失敗」→ error 列重排、回到 ActiveStage
+    window._retry_all_failed()
+    qapp.processEvents()
+    assert window._stage.currentWidget() is window._active_stage
+
+    # 清空 → 回到拖放區
+    for row in range(window._model.rowCount() - 1, -1, -1):
+        window._model.remove_job(window._model.item(row).job_id)
+    qapp.processEvents()
+    assert window._drop_zone.isVisible()
+    assert not window._stage.isVisible()
+
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
+def test_engine_setting_saved_via_dialog(qapp, temp_settings, fake_keyring) -> None:
+    """引擎選單已移入設定對話框：儲存後 MainWindow 讀得到新引擎。"""
+    from video_translate.app.main_window import MainWindow
+    from video_translate.app.settings_dialog import ENGINE_OPTIONS, SettingsDialog
+
+    window = MainWindow()
+    assert window._current_engine() == "embedded"
+
+    dialog = SettingsDialog()
+    cli_idx = next(i for i, (v, _) in enumerate(ENGINE_OPTIONS) if v == "claude-cli")
+    dialog._engine_combo.setCurrentIndex(cli_idx)
+    dialog._on_save()
+    assert window._current_engine() == "claude-cli"
 
     window.close()
     qapp.processEvents()
