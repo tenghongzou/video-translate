@@ -22,6 +22,103 @@ def _centered(widget: QWidget) -> QHBoxLayout:
     return row
 
 
+class WelcomeStage(QWidget):
+    """場景 0——首次見面：產品自我介紹、隱私賣點、下載規格與明確同意。
+
+    模型下載只在使用者按下「下載並開始使用」後才開始（修「4.3 GB
+    無同意自動下載」）；「稍後再說」保留空狀態可用（中文直通不需模型）。
+    """
+
+    startRequested = Signal()
+    laterRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(tokens.SPACING_XL, tokens.SPACING_XL, tokens.SPACING_XL, tokens.SPACING_XL)
+        layout.setSpacing(tokens.SPACING_MD)
+        layout.addStretch(2)
+
+        self._icon = QLabel(self)
+        self._icon.setFixedSize(48, 48)
+        layout.addLayout(_centered(self._icon))
+
+        title = QLabel("影片自動字幕翻譯", self)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_font = QFont(title.font())
+        title_font.setPointSize(20)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        title.setFont(title_font)
+        layout.addWidget(title)
+
+        self._value_label = QLabel(
+            "把影片拖進來，自動辨識語音並翻譯成台灣繁體字幕。\n"
+            "完全離線處理——影片與聲音不會離開你的電腦。",
+            self,
+        )
+        self._value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._value_label.setWordWrap(True)
+        layout.addWidget(self._value_label)
+
+        self._requirement_label = QLabel(self)
+        self._requirement_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._requirement_label.setWordWrap(True)
+        layout.addWidget(self._requirement_label)
+
+        self._disk_label = QLabel(self)
+        self._disk_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._disk_label)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self._later_button = QPushButton("稍後再說", self)
+        self._later_button.setAccessibleName("稍後再下載模型")
+        self._later_button.clicked.connect(lambda: self.laterRequested.emit())
+        buttons.addWidget(self._later_button)
+        self._start_button = QPushButton("下載並開始使用", self)
+        self._start_button.setObjectName("primaryButton")
+        self._start_button.setAccessibleName("下載模型並開始使用")
+        self._start_button.setDefault(True)
+        self._start_button.clicked.connect(lambda: self.startRequested.emit())
+        buttons.addWidget(self._start_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        layout.addStretch(3)
+
+        theme.ensure_keyboard_focus(self._start_button, self._later_button)
+        self._disk_ok = True
+        self._apply_palette()
+        tokens.subscribe_color_scheme(self._apply_palette)
+
+    def set_requirements(self, needed_bytes: int, free_bytes: int) -> None:
+        """更新下載規格與磁碟檢查；空間不足時擋下開始按鈕。"""
+        from video_translate.core import model_store
+
+        needed = model_store.format_size(needed_bytes)
+        self._requirement_label.setText(
+            f"首次使用需下載 AI 模型（共約 {needed}），之後即可完全離線使用。"
+        )
+        # 預估值再留 10% 緩衝，避免下載到一半塞爆磁碟
+        self._disk_ok = free_bytes > needed_bytes * 1.1
+        if self._disk_ok:
+            self._disk_label.setText(f"磁碟可用空間：{model_store.format_size(free_bytes)}")
+        else:
+            self._disk_label.setText(
+                f"磁碟空間不足——需要約 {needed}，目前僅剩 {model_store.format_size(free_bytes)}"
+            )
+        self._start_button.setEnabled(self._disk_ok)
+        self._apply_palette()
+
+    def _apply_palette(self, *_args) -> None:  # noqa: ANN002
+        secondary = theme.secondary_text_color()
+        self._value_label.setStyleSheet(f"color: {secondary};")
+        self._requirement_label.setStyleSheet(f"color: {secondary};")
+        self._disk_label.setStyleSheet(
+            f"color: {secondary if self._disk_ok else theme.status_color('error')};"
+        )
+        self._icon.setPixmap(icons.pixmap("film", tokens.color("accent"), 48))
+
+
 class ActiveStage(QWidget):
     """處理中場景：大環形進度 + 目前檔名 + 階段敘述 + 佇列摘要 + 取消。"""
 

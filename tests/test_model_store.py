@@ -271,3 +271,97 @@ class TestConcurrentDownload:
         assert result == [_tmp_gguf_dir / _FILE]
         assert (1234, None) in seen  # 等待期間看得到對方的下載進展
         assert (_tmp_gguf_dir / _FILE).read_bytes() == b"y" * 1234
+
+
+# ---- whisper 模型（多檔 repo）下載 ----
+
+
+_WHISPER_FILES = {
+    "config.json": b'{"model_type": "whisper"}',
+    "tokenizer.json": b"{}",
+    "vocabulary.txt": b"a\nb\n",
+    "model.bin": b"w" * 2000,
+}
+
+
+@pytest.fixture()
+def _tmp_whisper_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        model_store, "whisper_dir", lambda name: tmp_path / "whisper" / name
+    )
+    return tmp_path / "whisper"
+
+
+def _whisper_transport(files: dict[str, bytes] = _WHISPER_FILES) -> httpx.MockTransport:
+    repo = "Systran/faster-whisper-large-v3"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/api/models/{repo}":
+            siblings = [{"rfilename": n} for n in (*files, ".gitattributes", "README.md")]
+            return httpx.Response(200, json={"siblings": siblings})
+        for name, body in files.items():
+            if path == f"/{repo}/resolve/main/{name}":
+                return httpx.Response(
+                    200, content=body, headers={"Content-Length": str(len(body))}
+                )
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+class TestDownloadWhisper:
+    def test_downloads_all_files_and_marks_complete(self, _tmp_whisper_dir):
+        seen: list[str] = []
+        path = model_store.download_whisper(
+            "large-v3",
+            on_progress=lambda name, done, total: seen.append(name),
+            transport=_whisper_transport(),
+        )
+        for name, body in _WHISPER_FILES.items():
+            assert (path / name).read_bytes() == body
+        assert model_store.has_whisper("large-v3")
+        # dotfile 與 README 不下載；model.bin 排最後（小檔先就位）
+        assert not (path / ".gitattributes").exists()
+        assert not (path / "README.md").exists()
+        assert seen[-1] == "model.bin"
+
+    def test_complete_marker_skips_download(self, _tmp_whisper_dir):
+        dest = model_store.whisper_dir("large-v3")
+        dest.mkdir(parents=True)
+        (dest / ".complete").touch()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("不應發出任何請求")
+
+        path = model_store.download_whisper(
+            "large-v3", transport=httpx.MockTransport(handler)
+        )
+        assert path == dest
+
+    def test_repo_without_model_bin_fails(self, _tmp_whisper_dir):
+        files = {"config.json": b"{}"}
+        with pytest.raises(model_store.DownloadError, match="model.bin"):
+            model_store.download_whisper("large-v3", transport=_whisper_transport(files))
+
+    def test_api_error_raises_download_error(self, _tmp_whisper_dir):
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500)
+
+        with pytest.raises(model_store.DownloadError, match="檔案清單"):
+            model_store.download_whisper("large-v3", transport=httpx.MockTransport(handler))
+
+    def test_cancel_mid_download_keeps_partial(self, _tmp_whisper_dir):
+        with pytest.raises(model_store.DownloadCancelled):
+            model_store.download_whisper(
+                "large-v3",
+                should_cancel=lambda: True,
+                transport=_whisper_transport(),
+            )
+        assert not model_store.has_whisper("large-v3")  # 未完成不得標記 complete
+
+    def test_full_repo_id(self, _tmp_whisper_dir):
+        assert model_store.whisper_repo("myorg/my-whisper") == "myorg/my-whisper"
+        assert (
+            model_store.whisper_repo("large-v3") == "Systran/faster-whisper-large-v3"
+        )
