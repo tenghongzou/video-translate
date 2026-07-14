@@ -6,6 +6,11 @@ HTTP Range 續傳，完成後才 rename 成正式檔名——中途取消或斷�
 
 大檔下載中途斷線是常態（實測 CDN 會 reset 連線），因此網路類
 錯誤自動從 .part 斷點續傳重試；只有「連續多次毫無進度」才放棄。
+
+download_gguf 全程持有檔案鎖（filelock）：GUI 背景下載與引擎的
+最後防線可能同時呼叫，若不串行化，兩條執行緒會同時 Range 續傳
+寫同一個 .part 檔造成資料毀損。等待鎖的一方以輪詢方式取鎖，
+期間回報對方 .part 的大小，讓 UI 看得到「別人正在下載」的進展。
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ _CONNECT_TIMEOUT = 10.0
 _READ_TIMEOUT = 600.0  # 串流兩個 chunk 之間的逾時
 _CHUNK_SIZE = 1 << 20  # 1 MB
 _MAX_STALLED_RETRIES = 5  # 連續無進度的重試上限（有進度就歸零）
+_LOCK_POLL_SECONDS = 1.0  # 等待檔案鎖的輪詢間隔（期間檢查取消、回報進度）
 
 
 class DownloadError(RuntimeError):
@@ -65,12 +71,52 @@ def download_gguf(
     on_progress(已下載 bytes, 總 bytes 或 None)；失敗丟 DownloadError，
     should_cancel 回 True 時丟 DownloadCancelled。網路類錯誤自動從
     斷點續傳重試，連續 _MAX_STALLED_RETRIES 次毫無進度才放棄。
+
+    全程持有檔案鎖：多方（GUI 背景下載、引擎最後防線）同時呼叫
+    只會有一方實際下載；等待方輪詢取鎖，期間回報對方 .part 的
+    大小（total 為 None），取得鎖後若已下載完成則直接回傳。
     """
     dest = gguf_path(filename)
     if has_gguf(filename):
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
+
+    from filelock import FileLock, Timeout
+
+    lock = FileLock(str(dest) + ".lock")
+    # 輪詢 + 短 timeout 取鎖：不無限期硬等，等待期間仍可取消、回報進度
+    while True:
+        if should_cancel is not None and should_cancel():
+            raise DownloadCancelled()
+        try:
+            lock.acquire(timeout=_LOCK_POLL_SECONDS)
+            break
+        except Timeout:
+            # 另一方持鎖下載中：回報其 .part 大小，讓等待方看得到進展
+            if on_progress is not None:
+                try:
+                    on_progress(part.stat().st_size, None)
+                except OSError:
+                    pass  # .part 尚未建立或對方剛 rename 成正式檔
+    try:
+        if has_gguf(filename):
+            return dest  # 等待期間另一方已下載完成
+        return _download_locked(repo, filename, dest, part, on_progress, should_cancel, transport)
+    finally:
+        lock.release()
+
+
+def _download_locked(
+    repo: str,
+    filename: str,
+    dest: Path,
+    part: Path,
+    on_progress: Callable[[int, int | None], None] | None,
+    should_cancel: Callable[[], bool] | None,
+    transport: httpx.BaseTransport | None,
+) -> Path:
+    """實際下載（呼叫端已持有檔案鎖）：斷點續傳直到完成或放棄。"""
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
 
     stalled = 0

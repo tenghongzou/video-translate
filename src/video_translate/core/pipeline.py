@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import asr, segmenter
+from . import asr, model_store, segmenter
 from .burn import burn_skip_reason, burn_subtitles
 from .glossary import load_glossary
 from .subtitle import write_srt, write_vtt
@@ -93,6 +93,40 @@ def _verify(
         on_progress("verify", i, total, text)
 
 
+def _ensure_embedded_model(
+    settings: EngineSettings,
+    on_progress: ProgressCallback,
+    should_cancel: CancelCheck | None,
+) -> None:
+    """內置引擎模型缺失時先帶進度下載，避免翻譯階段無聲卡在引擎內部。
+
+    download_gguf 的 on_progress 回呼很密（每個 chunk 一次），
+    此處以訊息去重（整數百分比）後才 emit，避免灌爆 UI 事件佇列。
+    """
+    if model_store.has_gguf(settings.embedded_filename):
+        return
+    on_progress("translate", 0, 0, "下載翻譯模型（4.3 GB，首次使用）…")
+    last = ""
+
+    def _report(done: int, total: int | None) -> None:
+        nonlocal last
+        msg = f"下載翻譯模型 {done * 100 // total}%…" if total else "下載翻譯模型…"
+        if msg != last:
+            last = msg
+            on_progress("translate", 0, 0, msg)
+
+    try:
+        model_store.download_gguf(
+            settings.embedded_repo,
+            settings.embedded_filename,
+            on_progress=_report,
+            should_cancel=should_cancel,
+        )
+    except model_store.DownloadCancelled as exc:
+        raise JobCancelled() from exc
+    # DownloadError 不攔：讓它往上冒，worker 會顯示錯誤訊息
+
+
 def run(
     job: Job,
     settings: EngineSettings,
@@ -106,7 +140,13 @@ def run(
     glossary = load_glossary(job.glossary_path) if job.glossary_path is not None else None
 
     # ① 語音辨識（PyAV 直接解碼影片，不經 wav 中繼檔）
-    on_progress("transcribe", 0, 0, "載入模型…")
+    # WhisperModel(...) 首次使用會靜默下載約 3 GB，文案要誠實說明
+    detail = (
+        "載入模型…"
+        if asr.is_whisper_cached(settings.whisper_model)
+        else "首次使用需下載語音辨識模型（可能需要數分鐘）…"
+    )
+    on_progress("transcribe", 0, 0, detail)
     segments, detected_lang = asr.transcribe(
         job.video_path, job.source_lang, settings, on_progress, should_cancel
     )
@@ -121,8 +161,10 @@ def run(
         on_progress("verify", 0, len(segments), "")
         _passthrough_zh(segments, on_progress, should_cancel)
     else:
+        if job.engine == "embedded":
+            _ensure_embedded_model(settings, on_progress, should_cancel)
         engine = create_engine(job.engine, settings)
-        on_progress("translate", 0, len(segments), f"engine={job.engine}")
+        on_progress("translate", 0, len(segments), "準備翻譯…")
         _translate(segments, source_lang, engine, on_progress, should_cancel, glossary)
 
         on_progress("verify", 0, len(segments), "")

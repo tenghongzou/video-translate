@@ -4,7 +4,14 @@ import wave
 
 import pytest
 
-from video_translate.core.asr import _CHUNK_SECONDS, _SAMPLE_RATE, chunk_offsets, decode_media
+from video_translate.core import asr
+from video_translate.core.asr import (
+    _CHUNK_SECONDS,
+    _SAMPLE_RATE,
+    chunk_offsets,
+    decode_media,
+    is_whisper_cached,
+)
 
 
 def test_chunk_offsets_short_audio_single_chunk():
@@ -59,3 +66,31 @@ class TestDecodeMedia:
         path.write_text("這不是影片")
         with pytest.raises(RuntimeError, match="無法開啟影音檔"):
             decode_media(path)
+
+
+class TestIsWhisperCached:
+    """whisper 快取偵測：決定 UI 顯示「載入模型」還是「首次下載」文案。"""
+
+    @pytest.fixture(autouse=True)
+    def _tmp_model_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(asr, "_model_dir", lambda: str(tmp_path))
+        return tmp_path
+
+    def test_false_when_dir_missing(self):
+        assert is_whisper_cached("large-v3") is False
+
+    def test_false_when_dir_empty(self, _tmp_model_dir):
+        (_tmp_model_dir / "models--Systran--faster-whisper-large-v3").mkdir()
+        assert is_whisper_cached("large-v3") is False
+
+    def test_true_when_snapshot_present(self, _tmp_model_dir):
+        repo = _tmp_model_dir / "models--Systran--faster-whisper-large-v3"
+        (repo / "snapshots" / "abc123").mkdir(parents=True)
+        assert is_whisper_cached("large-v3") is True
+
+    def test_full_repo_id_maps_to_hf_cache_layout(self, _tmp_model_dir):
+        """model_name 含 "/" 視為完整 repo id：models--{org}--{name}。"""
+        repo = _tmp_model_dir / "models--myorg--my-whisper"
+        (repo / "snapshots").mkdir(parents=True)
+        assert is_whisper_cached("myorg/my-whisper") is True
+        assert is_whisper_cached("otherorg/my-whisper") is False
