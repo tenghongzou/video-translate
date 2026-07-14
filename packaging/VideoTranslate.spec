@@ -188,7 +188,8 @@ coll = COLLECT(
 app = BUNDLE(
     coll,
     name="VideoTranslate.app",
-    icon=None,
+    # scripts/make_icon.py 產生（膠框＋字幕條、Azure 品牌漸層）
+    icon=str(SPEC_DIR / "VideoTranslate.icns"),
     bundle_identifier="com.tenghongzou.videotranslate",
     version=APP_VERSION,
     info_plist={
