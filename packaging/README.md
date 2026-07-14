@@ -14,7 +14,7 @@ scripts/build_macos.sh
 
 ```bash
 # 1) 相依自我檢查（永久診斷功能）：驗證 opencc 字典、faster-whisper、
-#    ctranslate2、PySide6/qfluentwidgets、PyAV 在 bundle 內可用
+#    ctranslate2、PySide6 與 SVG 圖示 render、PyAV 在 bundle 內可用
 dist/VideoTranslate.app/Contents/MacOS/VideoTranslate --self-check
 
 # 2) GUI 啟動煙霧測試（無頭環境）
@@ -29,15 +29,14 @@ QT_QPA_PLATFORM=offscreen dist/VideoTranslate.app/Contents/MacOS/VideoTranslate
 - 資料檔（漏了會在執行期炸）：
   - `collect_data_files("opencc")`：s2twp 等 config JSON 與字典 txt
   - `collect_data_files("faster_whisper")`：silero VAD onnx
-  - `collect_data_files("qfluentwidgets")`：1.11.x 資源已編進 `_rc/resource.py`
-    （隨 PYZ 收），此呼叫目前為空但保留相容
   - `collect_dynamic_libs("ctranslate2")`：libctranslate2 dylib
   - `collect_dynamic_libs("llama_cpp")` + `collect_data_files("llama_cpp")`：
     內置翻譯引擎（embedded）的 libllama/libggml 系 dylib 與資源檔
 - PySide6 瘦身：excludes 排掉 QtWebEngine/Qt3D/QtQuick/QtCharts/QtMultimedia
   等；另在 Analysis 後修剪 Qt plugin 連帶拖進的 QtVirtualKeyboard/QtQml/
   QtQuick/QtPdf framework（virtualkeyboard 輸入法 plugin 與 qpdf 圖片
-  plugin，本 App 用不到）。**QtSvg/QtXml 是 qfluentwidgets 的硬相依，不可排除。**
+  plugin，本 App 用不到）。**QtSvg 與 imageformats/libqsvg plugin 不可排除**——App 圖示以 SVG
+  render（`video_translate.app.icons`），排掉會全部變空白。
 - **ffmpeg 不打包**：執行期偵測 PATH，找不到時 App 內已有安裝引導
   （`brew install ffmpeg`）。
 - whisper 模型與 embedded 引擎的 GGUF 模型皆不打包：首次執行下載至

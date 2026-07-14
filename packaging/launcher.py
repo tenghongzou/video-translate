@@ -1,8 +1,8 @@
 """PyInstaller 進入點。
 
 `VideoTranslate --self-check`：不啟動 GUI，僅驗證打包後關鍵相依可正常
-import（opencc 字典、faster-whisper、ctranslate2、PySide6/qfluentwidgets、
-PyAV），成功印出 OK 後退出——作為打包產物的永久診斷功能。
+import（opencc 字典、faster-whisper、ctranslate2、PySide6 與 SVG 圖示
+render、PyAV），成功印出 OK 後退出——作為打包產物的永久診斷功能。
 
 `VideoTranslate --cli <args...>`：走 CLI 進入點跑完整 pipeline，
 不開 GUI——可在終端機直接測試打包產物的字幕流程。
@@ -47,8 +47,14 @@ def _self_check() -> int:
 
     def _qt() -> str:
         import PySide6.QtCore
-        import qfluentwidgets  # noqa: F401
+        from PySide6.QtGui import QGuiApplication
 
+        # App 圖示以 SVG render（video_translate.app.icons），
+        # 驗證 imageformats/libqsvg plugin 有被打進 bundle
+        app = QGuiApplication.instance() or QGuiApplication([])  # noqa: F841
+        from video_translate.app import icons
+
+        assert not icons.pixmap("film", "#000000", 16).isNull(), "SVG plugin 缺失"
         return f"Qt {PySide6.QtCore.qVersion()}"
 
     def _av() -> str:
@@ -59,7 +65,7 @@ def _self_check() -> int:
     check("opencc", _opencc)
     check("faster_whisper", _faster_whisper)
     check("ctranslate2", _ctranslate2)
-    check("PySide6/qfluentwidgets", _qt)
+    check("PySide6/SVG icons", _qt)
     check("av", _av)
 
     if failures:

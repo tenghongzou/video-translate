@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
-from qfluentwidgets import Theme, setTheme, setThemeColor
 
+from video_translate.app import tokens
 from video_translate.app.main_window import MainWindow
 
 
@@ -15,14 +14,15 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("VideoTranslate")
     app.setOrganizationName("VideoTranslate")
-    setTheme(Theme.AUTO)
-    setThemeColor(QColor("#7C5CFC"))  # 品牌主色
+    app.setStyleSheet(tokens.app_qss())
 
-    # 運行中切換系統外觀時 qfluentwidgets 不會自動跟進（Qt 6.5+ 才有此 signal），
-    # 監聽系統色彩配置變化後重套 AUTO 主題讓深/淺色即時切換。
+    # 運行中切換系統外觀：重套依主題產生的 QSS（Qt 6.5+ 才有此 signal）。
+    # 各自訂繪製元件在 paint 時讀 token，只需重繪，由各元件自行訂閱。
     style_hints = app.styleHints()
     if hasattr(style_hints, "colorSchemeChanged"):
-        style_hints.colorSchemeChanged.connect(lambda _scheme: setTheme(Theme.AUTO))
+        style_hints.colorSchemeChanged.connect(
+            lambda _scheme: app.setStyleSheet(tokens.app_qss())
+        )
 
     window = MainWindow()
     window.show()

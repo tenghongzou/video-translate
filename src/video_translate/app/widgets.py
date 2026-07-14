@@ -1,0 +1,213 @@
+"""自訂繪製元件：進度條（全 app 唯一一種）、狀態點、inline banner。
+
+所有元件在 paint / 套樣式時讀 tokens，深淺色切換只需重繪或
+重套一次樣式（見 tokens.subscribe_color_scheme）。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QRectF, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QToolButton,
+    QWidget,
+)
+
+from video_translate.app import icons, theme, tokens
+
+
+class SlimProgressBar(QProgressBar):
+    """4px 細線進度條——全 app 統一的唯一進度元件。
+
+    繼承 QProgressBar 保留輔助技術的進度語意與既有 API：
+    - setRange(0, 100) + setValue(n)：一般進度
+    - setRange(0, 0)：indeterminate（滑動片段動畫）
+    - set_error(True)：fill 轉錯誤色（下載/處理失敗時）
+    """
+
+    _BAR_HEIGHT = 4
+    _SEGMENT_RATIO = 0.3  # indeterminate 滑動片段佔寬度比例
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(8)
+        self.setTextVisible(False)
+        self._error = False
+        self._offset = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._advance)
+
+    def set_error(self, error: bool) -> None:
+        if self._error != error:
+            self._error = error
+            self.update()
+
+    # 進度模式切換與顯隱都要同步動畫計時器（隱藏時不空轉）
+    def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
+        super().setRange(minimum, maximum)
+        self._sync_timer()
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: ANN001
+        super().hideEvent(event)
+        self._timer.stop()
+
+    def _is_indeterminate(self) -> bool:
+        return self.minimum() == 0 and self.maximum() == 0
+
+    def _sync_timer(self) -> None:
+        if self._is_indeterminate() and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _advance(self) -> None:
+        self._offset = (self._offset + 0.015) % 1.0
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(0, 0, 0, 0))
+        width = self.width()
+        y = (self.height() - self._BAR_HEIGHT) / 2
+        radius = self._BAR_HEIGHT / 2
+
+        painter.setBrush(_rgba(tokens.color("progress-track")))
+        painter.drawRoundedRect(QRectF(0, y, width, self._BAR_HEIGHT), radius, radius)
+
+        fill = tokens.color("status-error" if self._error else "accent")
+        painter.setBrush(QColor(fill))
+        if self._is_indeterminate():
+            segment = width * self._SEGMENT_RATIO
+            x = self._offset * (width + segment) - segment
+            rect = QRectF(x, y, segment, self._BAR_HEIGHT).intersected(
+                QRectF(0, y, width, self._BAR_HEIGHT)
+            )
+            if rect.width() > 0:
+                painter.drawRoundedRect(rect, radius, radius)
+        elif self.maximum() > self.minimum():
+            ratio = (self.value() - self.minimum()) / (self.maximum() - self.minimum())
+            if ratio > 0:
+                painter.drawRoundedRect(
+                    QRectF(0, y, width * ratio, self._BAR_HEIGHT), radius, radius
+                )
+
+
+class StatusDot(QWidget):
+    """引擎健康狀態點（自繪圓形，取代字元 ●——尺寸與對齊可控）。
+
+    state: ok / checking / error；顏色在 paint 時讀 token，
+    主題切換只需 update()。
+    """
+
+    _STATE_TOKENS = {
+        "ok": "status-done",
+        "checking": "status-queued",
+        "error": "status-error",
+    }
+    _DIAMETER = 8
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(14, 14)
+        self._state = "checking"
+
+    def set_state(self, state: str) -> None:
+        if state != self._state:
+            self._state = state
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        token = self._STATE_TOKENS.get(self._state, "status-queued")
+        painter.setPen(QColor(0, 0, 0, 0))
+        painter.setBrush(QColor(tokens.color(token)))
+        x = (self.width() - self._DIAMETER) / 2
+        y = (self.height() - self._DIAMETER) / 2
+        painter.drawEllipse(QRectF(x, y, self._DIAMETER, self._DIAMETER))
+
+
+class InlineBanner(QFrame):
+    """嵌入版面的警示橫幅（取代飄浮 InfoBar）：圖示＋訊息＋動作＋關閉。"""
+
+    closed = Signal()
+
+    def __init__(self, message: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("inlineBanner")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(
+            tokens.SPACING_MD, tokens.SPACING_SM, tokens.SPACING_SM, tokens.SPACING_SM
+        )
+        layout.setSpacing(tokens.SPACING_SM)
+
+        self._icon = QLabel(self)
+        self._icon.setFixedSize(16, 16)
+        layout.addWidget(self._icon, 0)
+
+        self._message_label = QLabel(message, self)
+        self._message_label.setWordWrap(True)
+        layout.addWidget(self._message_label, 1)
+
+        self._close_button = QToolButton(self)
+        self._close_button.setToolTip("關閉提示")
+        self._close_button.setAccessibleName("關閉提示")
+        self._close_button.clicked.connect(self._on_close_clicked)
+        layout.addWidget(self._close_button, 0)
+        theme.ensure_keyboard_focus(self._close_button)
+
+        self.setAccessibleName(f"警示：{message}")
+        self._apply_style()
+        tokens.subscribe_color_scheme(self._apply_style)
+
+    def add_action(self, text: str, slot) -> QPushButton:  # noqa: ANN001
+        """在關閉鈕前插入一顆動作按鈕（例如「重試下載」）。"""
+        button = QPushButton(text, self)
+        button.clicked.connect(slot)
+        theme.ensure_keyboard_focus(button)
+        layout: QHBoxLayout = self.layout()  # type: ignore[assignment]
+        layout.insertWidget(layout.count() - 1, button, 0)
+        return button
+
+    def _on_close_clicked(self) -> None:
+        self.closed.emit()
+
+    def _apply_style(self) -> None:
+        self.setStyleSheet(
+            f"""
+QFrame#inlineBanner {{
+    background: {tokens.color("status-warning-tint")};
+    border: 1px solid {tokens.color("border-hairline")};
+    border-radius: {tokens.RADIUS_CONTROL}px;
+}}
+QFrame#inlineBanner QLabel {{
+    background: transparent;
+    border: none;
+}}
+"""
+        )
+        warning = tokens.color("status-warning")
+        self._icon.setPixmap(icons.pixmap("warning", warning, 16))
+        self._close_button.setIcon(icons.icon("x", tokens.color("text-secondary"), 14))
+
+
+def _rgba(css: str) -> QColor:
+    """把 token 的 'rgba(r, g, b, a)' 字串轉 QColor（也接受 #RRGGBB）。"""
+    if css.startswith("#"):
+        return QColor(css)
+    parts = css.removeprefix("rgba(").removesuffix(")").split(",")
+    r, g, b = (int(p.strip()) for p in parts[:3])
+    alpha = float(parts[3].strip())
+    return QColor(r, g, b, round(alpha * 255))

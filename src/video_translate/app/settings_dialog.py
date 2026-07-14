@@ -7,16 +7,18 @@ from pathlib import Path
 import keyring
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox, LineEdit, PasswordLineEdit, PrimaryPushButton, PushButton
 
 from video_translate.app import theme
 from video_translate.core.types import EngineSettings
@@ -98,7 +100,7 @@ class SettingsDialog(QDialog):
         # ---- 語音辨識 ----
         asr_group = QGroupBox("語音辨識", self)
         asr_form = QFormLayout(asr_group)
-        self._whisper_combo = ComboBox(asr_group)
+        self._whisper_combo = QComboBox(asr_group)
         self._whisper_combo.addItems(WHISPER_MODELS)
         asr_form.addRow("Whisper 模型：", self._whisper_combo)
         hint = QLabel("模型越大越準確，但速度越慢、越吃資源。", asr_group)
@@ -110,10 +112,10 @@ class SettingsDialog(QDialog):
         # ---- 本地引擎 ----
         local_group = QGroupBox("本地引擎（Ollama / LM Studio）", self)
         local_form = QFormLayout(local_group)
-        self._local_url_edit = LineEdit(local_group)
+        self._local_url_edit = QLineEdit(local_group)
         self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
         local_form.addRow("Base URL：", self._local_url_edit)
-        self._local_model_edit = LineEdit(local_group)
+        self._local_model_edit = QLineEdit(local_group)
         self._local_model_edit.setPlaceholderText("hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M")
         local_form.addRow("模型名：", self._local_model_edit)
         root.addWidget(local_group)
@@ -121,10 +123,11 @@ class SettingsDialog(QDialog):
         # ---- Claude API ----
         claude_group = QGroupBox("Claude API", self)
         claude_form = QFormLayout(claude_group)
-        self._claude_model_edit = LineEdit(claude_group)
+        self._claude_model_edit = QLineEdit(claude_group)
         self._claude_model_edit.setPlaceholderText("claude-opus-4-8")
         claude_form.addRow("模型名：", self._claude_model_edit)
-        self._api_key_edit = PasswordLineEdit(claude_group)
+        self._api_key_edit = QLineEdit(claude_group)
+        self._api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self._api_key_edit.setPlaceholderText("留空則改用 ANTHROPIC_API_KEY 環境變數")
         claude_form.addRow("API Key：", self._api_key_edit)
         root.addWidget(claude_group)
@@ -132,7 +135,7 @@ class SettingsDialog(QDialog):
         # ---- Claude CLI ----
         cli_group = QGroupBox("Claude CLI", self)
         cli_form = QFormLayout(cli_group)
-        self._cli_model_combo = ComboBox(cli_group)
+        self._cli_model_combo = QComboBox(cli_group)
         self._cli_model_combo.addItems(CLAUDE_CLI_MODELS)
         cli_form.addRow("模型：", self._cli_model_combo)
         root.addWidget(cli_group)
@@ -141,21 +144,21 @@ class SettingsDialog(QDialog):
         out_group = QGroupBox("輸出", self)
         out_form = QFormLayout(out_group)
         glossary_row = QHBoxLayout()
-        self._glossary_edit = LineEdit(out_group)
+        self._glossary_edit = QLineEdit(out_group)
         self._glossary_edit.setReadOnly(True)
         self._glossary_edit.setPlaceholderText("未設定")
         self._glossary_edit.setAccessibleName("術語表路徑")
         glossary_row.addWidget(self._glossary_edit, 1)
-        browse_button = PushButton("選擇…", out_group)
+        browse_button = QPushButton("選擇…", out_group)
         browse_button.setAccessibleName("選擇術語表檔案")
         browse_button.clicked.connect(self._pick_glossary)
         glossary_row.addWidget(browse_button, 0)
-        clear_button = PushButton("清除", out_group)
+        clear_button = QPushButton("清除", out_group)
         clear_button.setAccessibleName("清除術語表")
         clear_button.clicked.connect(lambda: self._glossary_edit.setText(""))
         glossary_row.addWidget(clear_button, 0)
         out_form.addRow("術語表：", glossary_row)
-        self._format_combo = ComboBox(out_group)
+        self._format_combo = QComboBox(out_group)
         self._format_combo.addItems(OUTPUT_FORMATS)
         out_form.addRow("輸出格式：", self._format_combo)
         root.addWidget(out_group)
@@ -163,10 +166,11 @@ class SettingsDialog(QDialog):
         # ---- 按鈕列 ----
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        cancel_button = PushButton("取消", self)
+        cancel_button = QPushButton("取消", self)
         cancel_button.clicked.connect(self.reject)
         buttons.addWidget(cancel_button)
-        self._save_button = PrimaryPushButton("儲存", self)
+        self._save_button = QPushButton("儲存", self)
+        self._save_button.setObjectName("primaryButton")  # 吃 tokens.app_qss 的主色樣式
         self._save_button.setDefault(True)  # Enter 直接儲存
         self._save_button.clicked.connect(self._on_save)
         buttons.addWidget(self._save_button)

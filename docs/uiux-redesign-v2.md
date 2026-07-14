@@ -156,13 +156,15 @@ spacing: 4/8/12/16/20/24（4pt 網格）；radius: control 6 / card 10 / dropzon
 
 四方建議合併後的分階段路線（各階段可獨立驗收）：
 
-### Phase 0 — 立即修（不等改造，~2–3 天）
+### Phase 0 — 立即修（不等改造，~2–3 天）✅ 已完成
 第 1 節全部 12 項；優先序:0.1 死鎖 → 0.2 focus policy → 0.3 對比 → 0.5 鎖 PySide6≥6.8 → 其餘。
 
-### Phase 1 — 地基：tokens.py + QSS kit（~1 週）
-- 色彩/字階/間距/圓角集中 token 化，清掉三處重複灰值
-- qfluentwidgets 退場決策落地：控件換原生 + 自家 QSS；進度條一元化；`●` 換繪製圖形；列按鈕 icon 化
-- 低風險高感知，可先行出貨
+### Phase 1 — 地基：tokens.py + QSS kit（~1 週）✅ 已完成
+- 色彩/字階/間距/圓角集中 token 化（`tokens.py`），清掉三處重複灰值
+- qfluentwidgets 退場落地：控件換原生 + 最小 QSS（macOS 原生渲染即目標樣式）；
+  進度條一元化（`widgets.SlimProgressBar`）；`●` 換繪製圖形（`widgets.StatusDot`）；
+  InfoBar 換嵌入式 `widgets.InlineBanner`；列按鈕 icon 化（自備 SVG 圖示集 `icons.py`）
+- 新色系：處理中=品牌紫、cancelled 黃改琥珀；WCAG 對比以測試常駐把關（test_theme.py）
 
 ### Phase 2 — 場景骨架（~1.5–2 週）
 - QStackedWidget 四場景：初次設定／空投遞／處理中／完成
