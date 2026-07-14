@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import asr, model_store, segmenter
+from . import asr, asr_cache, model_store, segmenter
 from .burn import burn_skip_reason, burn_subtitles
 from .glossary import load_glossary
 from .subtitle import write_srt, write_vtt
@@ -139,17 +139,25 @@ def run(
     # ⓪ 術語表（可選）
     glossary = load_glossary(job.glossary_path) if job.glossary_path is not None else None
 
-    # ① 語音辨識（PyAV 直接解碼影片，不經 wav 中繼檔）
-    # WhisperModel(...) 首次使用會靜默下載約 3 GB，文案要誠實說明
-    detail = (
-        "載入模型…"
-        if asr.is_whisper_cached(settings.whisper_model)
-        else "首次使用需下載語音辨識模型（可能需要數分鐘）…"
-    )
-    on_progress("transcribe", 0, 0, detail)
-    segments, detected_lang = asr.transcribe(
-        job.video_path, job.source_lang, settings, on_progress, should_cancel
-    )
+    # ① 語音辨識（PyAV 直接解碼影片，不經 wav 中繼檔）。
+    # 辨識結果有快取：翻譯失敗重試時直接續跑翻譯，不重付數十分鐘的辨識
+    cached = asr_cache.load(job.video_path, settings.whisper_model, job.source_lang)
+    if cached is not None:
+        segments, detected_lang = cached
+        on_progress("transcribe", 1, 1, "使用先前的辨識結果，直接從翻譯階段續跑")
+    else:
+        detail = (
+            "載入模型…"
+            if asr.is_whisper_cached(settings.whisper_model)
+            else "首次使用需下載語音辨識模型（可能需要數分鐘）…"
+        )
+        on_progress("transcribe", 0, 0, detail)
+        segments, detected_lang = asr.transcribe(
+            job.video_path, job.source_lang, settings, on_progress, should_cancel
+        )
+        asr_cache.save(
+            job.video_path, settings.whisper_model, job.source_lang, segments, detected_lang
+        )
 
     # ② 分段整理
     segments = segmenter.prepare(segments)
