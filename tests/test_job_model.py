@@ -75,26 +75,26 @@ def test_format_clock() -> None:
 
 
 def test_format_stage_progress_transcribe_seconds() -> None:
-    assert format_stage_progress("transcribe", 30, 100) == "語音辨識 0:30 / 1:40"
+    assert format_stage_progress("transcribe", 30, 100) == "正在聽取語音 0:30 / 1:40"
 
 
 def test_format_stage_progress_transcribe_loading() -> None:
     # total 為 0 → 階段名＋detail（載入模型的情境）
-    assert format_stage_progress("transcribe", 0, 0, "載入模型…") == "語音辨識 載入模型…"
-    assert format_stage_progress("transcribe", 0, 0, "") == "語音辨識"
+    assert format_stage_progress("transcribe", 0, 0, "載入模型…") == "正在聽取語音 載入模型…"
+    assert format_stage_progress("transcribe", 0, 0, "") == "正在聽取語音"
 
 
 def test_format_stage_progress_sentences() -> None:
-    assert format_stage_progress("translate", 42, 120) == "翻譯 42/120 句"
-    assert format_stage_progress("verify", 42, 120) == "繁中驗證 42/120 句"
+    assert format_stage_progress("translate", 42, 120) == "正在翻譯 42/120 句"
+    assert format_stage_progress("verify", 42, 120) == "正在校對繁中 42/120 句"
 
 
 def test_format_stage_progress_burn_seconds() -> None:
-    assert format_stage_progress("burn", 83, 2700) == "燒錄影片 1:23 / 45:00"
+    assert format_stage_progress("burn", 83, 2700) == "正在燒錄影片 1:23 / 45:00"
 
 
 def test_format_stage_progress_write_unchanged() -> None:
-    assert format_stage_progress("write", 0, 1) == "寫出字幕 0/1"
+    assert format_stage_progress("write", 0, 1) == "正在寫出字幕 0/1"
 
 
 # ---- format_remaining / estimate_remaining_seconds ----
@@ -146,15 +146,15 @@ def test_stage_text_eta_after_threshold(monkeypatch) -> None:
 
     it = _item()
     it.apply_progress("transcribe", 0, 0, "載入模型…")  # 階段起點
-    assert it.stage_text == "語音辨識 載入模型…"
+    assert it.stage_text == "正在聽取語音 載入模型…"
 
     now[0] += 5.0
     it.apply_progress("transcribe", 10, 600, "")  # 未過門檻 → 不估
-    assert it.stage_text == "語音辨識 0:10 / 10:00"
+    assert it.stage_text == "正在聽取語音 0:10 / 10:00"
 
     now[0] += 15.0  # 累計 20 秒、辨識出 40 秒 → 2 秒影片/秒 → 剩 560 秒影片需 280 秒
     it.apply_progress("transcribe", 40, 600, "")
-    assert it.stage_text == "語音辨識 0:40 / 10:00 · 約剩 5 分鐘"
+    assert it.stage_text == "正在聽取語音 0:40 / 10:00 · 約剩 5 分鐘"
 
 
 def test_stage_text_eta_resets_on_stage_change(monkeypatch) -> None:
@@ -169,11 +169,11 @@ def test_stage_text_eta_resets_on_stage_change(monkeypatch) -> None:
     assert "約剩" in it.stage_text
 
     it.apply_progress("translate", 0, 120, "")  # 換階段 → ETA 清空
-    assert it.stage_text == "翻譯 0/120 句"
+    assert it.stage_text == "正在翻譯 0/120 句"
 
     now[0] += 16.0
     it.apply_progress("translate", 40, 120, "")  # 16 秒 40 句 → 剩 80 句約 32 秒
-    assert it.stage_text == "翻譯 40/120 句 · 約剩不到 1 分鐘"
+    assert it.stage_text == "正在翻譯 40/120 句 · 約剩不到 1 分鐘"
 
 
 def test_stage_text_no_eta_for_verify(monkeypatch) -> None:
@@ -185,7 +185,7 @@ def test_stage_text_no_eta_for_verify(monkeypatch) -> None:
     it.apply_progress("verify", 0, 120, "")
     now[0] += 60.0
     it.apply_progress("verify", 60, 120, "")
-    assert it.stage_text == "繁中驗證 60/120 句"
+    assert it.stage_text == "正在校對繁中 60/120 句"
 
 
 # ---- burn_note：燒錄被略過的原因 ----
