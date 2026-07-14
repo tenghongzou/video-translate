@@ -66,7 +66,10 @@ class EmbeddedEngine(TranslationEngine):
                 raise TranslationError(
                     f"內置引擎不可用：llama-cpp-python 未安裝或載入失敗（{exc}）"
                 ) from exc
-            # 最後防線：模型檔不在就先下載（GUI/CLI 正常流程會先帶進度下載好）
+            # 最後防線：模型檔不在就先下載。正常流程 pipeline/GUI 會在
+            # 翻譯前先帶進度下載好，走到這裡代表前面被略過（如直接以
+            # 程式呼叫引擎），僅為保險。download_gguf 內部有檔案鎖，
+            # 即使與 GUI 背景下載同時執行也只會有一方實際下載。
             path = model_store.download_gguf(
                 self._settings.embedded_repo, self._settings.embedded_filename
             )

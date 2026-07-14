@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -128,6 +132,27 @@ class TestDownload:
         with pytest.raises(model_store.DownloadError):
             model_store.download_gguf(_REPO, _FILE, transport=httpx.MockTransport(handler))
 
+    def test_cancel_while_waiting_for_lock(self, _tmp_gguf_dir, monkeypatch):
+        """等鎖期間也要能取消，不能無限期硬等。"""
+        from filelock import FileLock
+
+        monkeypatch.setattr(model_store, "_LOCK_POLL_SECONDS", 0.05)
+        holder = FileLock(str(_tmp_gguf_dir / _FILE) + ".lock")
+        holder.acquire()
+        try:
+            checks = {"n": 0}
+
+            def cancel() -> bool:
+                checks["n"] += 1
+                return checks["n"] > 2  # 前兩次輪詢不取消，確認有進入等待
+
+            with pytest.raises(model_store.DownloadCancelled):
+                model_store.download_gguf(
+                    _REPO, _FILE, should_cancel=cancel, transport=_transport()
+                )
+        finally:
+            holder.release()
+
     def test_midstream_disconnect_resumes_and_completes(self, _tmp_gguf_dir, monkeypatch):
         """下載中途斷線：自動以 Range 從斷點續傳直到完成（實測 CDN 會 reset）。"""
         # 縮小 chunk：斷線前已收的 bytes 要先落盤，續傳點才是 1000
@@ -157,3 +182,92 @@ class TestDownload:
         path = model_store.download_gguf(_REPO, _FILE, transport=_FlakyTransport())
         assert path.read_bytes() == _BODY
         assert calls == [None, "bytes=1000-"]
+
+
+class TestConcurrentDownload:
+    """檔案鎖串行化：兩方同時 download_gguf 只發生一次實際下載。"""
+
+    def test_two_threads_single_actual_download(self, _tmp_gguf_dir, monkeypatch):
+        monkeypatch.setattr(model_store, "_LOCK_POLL_SECONDS", 0.05)
+        gate = threading.Event()  # 卡住持鎖方的串流，確保另一方進入等鎖
+        calls = {"n": 0}
+
+        class _GatedStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield _BODY[:1000]
+                gate.wait(timeout=5)
+                yield _BODY[1000:]
+
+        class _CountingTransport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                calls["n"] += 1
+                return httpx.Response(
+                    200, stream=_GatedStream(), headers={"Content-Length": str(len(_BODY))}
+                )
+
+        results: list[Path] = []
+        errors: list[Exception] = []
+
+        def worker() -> None:
+            try:
+                results.append(
+                    model_store.download_gguf(_REPO, _FILE, transport=_CountingTransport())
+                )
+            except Exception as exc:  # noqa: BLE001 - 收集後在主執行緒斷言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)  # 讓等待方實際跑幾輪等鎖輪詢
+        gate.set()
+        for t in threads:
+            t.join(timeout=10)
+
+        assert errors == []
+        assert calls["n"] == 1  # 只有一方實際發出請求下載
+        dest = _tmp_gguf_dir / _FILE
+        assert results == [dest, dest]
+        assert dest.read_bytes() == _BODY
+        assert not (_tmp_gguf_dir / f"{_FILE}.part").exists()
+
+    def test_waiter_reports_part_progress_and_skips_when_done(
+        self, _tmp_gguf_dir, monkeypatch
+    ):
+        """等鎖期間回報對方 .part 大小；取鎖後發現已完成則直接回傳、不發請求。"""
+        from filelock import FileLock
+
+        monkeypatch.setattr(model_store, "_LOCK_POLL_SECONDS", 0.05)
+        part = _tmp_gguf_dir / f"{_FILE}.part"
+        part.write_bytes(b"y" * 1234)  # 模擬持鎖方已下載的部分
+        seen: list[tuple[int, int | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("等待方不該發出任何請求")
+
+        holder = FileLock(str(_tmp_gguf_dir / _FILE) + ".lock")
+        holder.acquire()
+        result: list[Path] = []
+        t = threading.Thread(
+            target=lambda: result.append(
+                model_store.download_gguf(
+                    _REPO,
+                    _FILE,
+                    on_progress=lambda d, total: seen.append((d, total)),
+                    transport=httpx.MockTransport(handler),
+                )
+            )
+        )
+        t.start()
+        # 等到等待方至少回報過一次「對方 .part 進度」
+        deadline = time.time() + 5
+        while not seen and time.time() < deadline:
+            time.sleep(0.02)
+        # 模擬持鎖方完成下載後釋放鎖
+        part.replace(_tmp_gguf_dir / _FILE)
+        holder.release()
+        t.join(timeout=10)
+
+        assert result == [_tmp_gguf_dir / _FILE]
+        assert (1234, None) in seen  # 等待期間看得到對方的下載進展
+        assert (_tmp_gguf_dir / _FILE).read_bytes() == b"y" * 1234

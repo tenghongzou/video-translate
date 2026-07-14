@@ -21,6 +21,19 @@ def _model_dir() -> str:
     return str(Path(user_data_dir("VideoTranslate")) / "models")
 
 
+def is_whisper_cached(model_name: str) -> bool:
+    """whisper 模型是否已下載到本機快取（供 UI 決定誠實的載入文案）。
+
+    model_name 含 "/" 視為完整 repo id（org/name），否則為
+    faster-whisper 的短名（如 "large-v3"），對應官方 repo
+    Systran/faster-whisper-{model_name}。HF 快取目錄命名規則為
+    models--{org}--{name}，目錄存在且非空即視為已快取。
+    """
+    repo_id = model_name if "/" in model_name else f"Systran/faster-whisper-{model_name}"
+    repo_dir = Path(_model_dir()) / ("models--" + repo_id.replace("/", "--"))
+    return repo_dir.is_dir() and any(repo_dir.iterdir())
+
+
 def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> list[int]:
     """回傳每塊起點的 sample index（最後不足一塊也算一塊）。"""
     chunk = chunk_seconds * _SAMPLE_RATE
