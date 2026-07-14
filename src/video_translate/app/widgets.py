@@ -187,12 +187,19 @@ class StatusDot(QWidget):
 
 
 class InlineBanner(QFrame):
-    """嵌入版面的警示橫幅（取代飄浮 InfoBar）：圖示＋訊息＋動作＋關閉。"""
+    """嵌入版面的橫幅（取代飄浮 InfoBar）：圖示＋訊息＋動作＋關閉。
+
+    tone="warning"（預設）＝琥珀警示；tone="info"＝中性提示
+    （accent 微染，用於「已加入 N 支影片」這類非警示訊息）。
+    """
 
     closed = Signal()
 
-    def __init__(self, message: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, message: str, parent: QWidget | None = None, *, tone: str = "warning"
+    ) -> None:
         super().__init__(parent)
+        self._tone = tone
         self.setObjectName("inlineBanner")
 
         layout = QHBoxLayout(self)
@@ -216,9 +223,15 @@ class InlineBanner(QFrame):
         layout.addWidget(self._close_button, 0)
         theme.ensure_keyboard_focus(self._close_button)
 
-        self.setAccessibleName(f"警示：{message}")
+        prefix = "警示" if tone == "warning" else "提示"
+        self.setAccessibleName(f"{prefix}：{message}")
         self._apply_style()
         tokens.subscribe_color_scheme(self._apply_style)
+
+    def set_message(self, message: str) -> None:
+        self._message_label.setText(message)
+        prefix = "警示" if self._tone == "warning" else "提示"
+        self.setAccessibleName(f"{prefix}：{message}")
 
     def add_action(self, text: str, slot) -> QPushButton:  # noqa: ANN001
         """在關閉鈕前插入一顆動作按鈕（例如「重試下載」）。"""
@@ -233,10 +246,16 @@ class InlineBanner(QFrame):
         self.closed.emit()
 
     def _apply_style(self) -> None:
+        if self._tone == "warning":
+            tint = tokens.color("status-warning-tint")
+            icon_name, icon_color = "warning", tokens.color("status-warning")
+        else:
+            tint = tokens.color("accent-tint")
+            icon_name, icon_color = "film", tokens.color("accent")
         self.setStyleSheet(
             f"""
 QFrame#inlineBanner {{
-    background: {tokens.color("status-warning-tint")};
+    background: {tint};
     border: 1px solid {tokens.color("border-hairline")};
     border-radius: {tokens.RADIUS_CONTROL}px;
 }}
@@ -246,8 +265,7 @@ QFrame#inlineBanner QLabel {{
 }}
 """
         )
-        warning = tokens.color("status-warning")
-        self._icon.setPixmap(icons.pixmap("warning", warning, 16))
+        self._icon.setPixmap(icons.pixmap(icon_name, icon_color, 16))
         self._close_button.setIcon(icons.icon("x", tokens.color("text-secondary"), 14))
 
 

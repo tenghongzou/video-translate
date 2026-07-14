@@ -9,8 +9,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+import dataclasses
+
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -115,13 +117,21 @@ class JobRowWidget(QFrame):
         self._retry_button.clicked.connect(lambda: self.retryClicked.emit(self._job_id()))
         top.addWidget(self._retry_button, 0)
 
+        self._play_button = self._make_icon_button("播放影片（播放器會自動載入字幕）")
+        self._play_button.clicked.connect(self._play_video)
+        top.addWidget(self._play_button, 0)
+
         self._reveal_button = QPushButton("在資料夾顯示", self)
         self._reveal_button.clicked.connect(self._reveal_in_folder)
         top.addWidget(self._reveal_button, 0)
         layout.addLayout(top)
 
         theme.ensure_keyboard_focus(
-            self._remove_button, self._cancel_button, self._retry_button, self._reveal_button
+            self._remove_button,
+            self._cancel_button,
+            self._retry_button,
+            self._play_button,
+            self._reveal_button,
         )
 
         self._progress_bar = widgets.SlimProgressBar(self)
@@ -179,7 +189,8 @@ class JobRowWidget(QFrame):
         self._progress_bar.setVisible(item.status == "running")
 
         text = item.stage_text
-        if item.detail and item.status == "running":
+        # total<=0 時 stage_text 已含 detail（見 format_stage_progress），別重複
+        if item.detail and item.status == "running" and item.total > 0:
             text = f"{text}　{item.detail}"
         self._stage_label.setText(text)
         self._stage_label.setStyleSheet(f"color: {theme.detail_text_color(item.status)};")
@@ -192,6 +203,7 @@ class JobRowWidget(QFrame):
         self._remove_button.setAccessibleName(f"移除 {name}")
         self._cancel_button.setAccessibleName(f"取消 {name}")
         self._retry_button.setAccessibleName(f"重試 {name}")
+        self._play_button.setAccessibleName(f"播放 {name}")
         self._reveal_button.setAccessibleName(f"在資料夾顯示 {name}")
 
         # icon 顏色跟隨主題次要文字色（refresh_theme 時會重進這裡重染）
@@ -199,12 +211,14 @@ class JobRowWidget(QFrame):
         self._remove_button.setIcon(icons.icon("trash", secondary, 16))
         self._cancel_button.setIcon(icons.icon("x", secondary, 16))
         self._retry_button.setIcon(icons.icon("retry", secondary, 16))
+        self._play_button.setIcon(icons.icon("play", secondary, 16))
 
         # 依狀態切換操作按鈕（含焦點保護）；取消常是「不要這個了」，也給移除
         visibility = [
             (self._remove_button, item.status in ("queued", "cancelled")),
             (self._cancel_button, item.status == "running"),
             (self._retry_button, item.status in ("error", "cancelled")),
+            (self._play_button, item.status == "done"),
             (self._reveal_button, item.status == "done" and item.output_path is not None),
         ]
         # 先顯示會出現的按鈕，焦點才有地方可去
@@ -236,6 +250,11 @@ class JobRowWidget(QFrame):
         if item.output_path is not None:
             # 開啟輸出檔所在資料夾（跨平台）
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(item.output_path.parent)))
+
+    def _play_video(self) -> None:
+        """用系統預設播放器開影片——字幕檔在旁邊，播放器會自動載入。"""
+        item = self._model.item(self._row)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(item.job.video_path)))
 
 
 class JobListPanel(QScrollArea):
@@ -376,6 +395,71 @@ class SetupCard(QFrame):
         self._retry_button.show()
 
 
+class BatchOptionsDialog(QDialog):
+    """更改「這一批」仍在排隊影片的選項（已開始處理的不受影響）。
+
+    把決策放在決策生效的時刻——選錯語言只能整批重跑數小時，
+    這裡是拖入後的後悔藥。
+    """
+
+    def __init__(self, job: Job, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("本批選項")
+
+        from PySide6.QtWidgets import QFormLayout
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(10)
+
+        form = QFormLayout()
+        self._lang_combo = QComboBox(self)
+        for _, label in LANG_OPTIONS:
+            self._lang_combo.addItem(label)
+        lang_idx = next(
+            (i for i, (v, _) in enumerate(LANG_OPTIONS) if v == job.source_lang), 0
+        )
+        self._lang_combo.setCurrentIndex(lang_idx)
+        self._lang_combo.setAccessibleName("本批影片的來源語言")
+        form.addRow("來源語言：", self._lang_combo)
+        self._bilingual_check = QCheckBox("雙語字幕", self)
+        self._bilingual_check.setChecked(job.bilingual)
+        form.addRow("", self._bilingual_check)
+        self._burn_check = QCheckBox("燒錄影片", self)
+        self._burn_check.setChecked(job.burn_in)
+        form.addRow("", self._burn_check)
+        root.addLayout(form)
+
+        note = QLabel("只影響這批仍在等待中的影片；已開始處理的不受影響。", self)
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {theme.secondary_text_color()};")
+        root.addWidget(note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel_button = QPushButton("取消", self)
+        cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(cancel_button)
+        apply_button = QPushButton("套用", self)
+        apply_button.setObjectName("primaryButton")
+        apply_button.setDefault(True)
+        apply_button.clicked.connect(self.accept)
+        buttons.addWidget(apply_button)
+        root.addLayout(buttons)
+
+        theme.ensure_keyboard_focus(
+            self._lang_combo, self._bilingual_check, self._burn_check,
+            cancel_button, apply_button,
+        )
+
+    def values(self) -> tuple[str, bool, bool]:
+        return (
+            LANG_OPTIONS[self._lang_combo.currentIndex()][0],
+            self._bilingual_check.isChecked(),
+            self._burn_check.isChecked(),
+        )
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -394,6 +478,8 @@ class MainWindow(QMainWindow):
         self._whisper_worker: WhisperDownloadWorker | None = None
         self._whisper_attempted: set[str] = set()  # 每會話只自動下載一次
         self._health_infobar: widgets.InlineBanner | None = None  # 引擎未就緒的常駐橫幅
+        self._batch_bar: widgets.InlineBanner | None = None  # 本批選項確認條
+        self._last_batch_ids: list[int] = []  # 最近一次拖入的 job_id（本批選項對象）
         self._last_health_ok: bool | None = None  # 上次健康結果；同一狀態不重複彈 InfoBar
         self._last_health_message = ""  # 最近一次健康訊息（稍後再說時餵給 banner）
         # 首次設定同意狀態：模型下載必須經使用者明確同意才開始
@@ -463,10 +549,15 @@ class MainWindow(QMainWindow):
         queue_bar.setSpacing(8)
         self._queue_count_label = QLabel("", self._queue_header)
         queue_bar.addWidget(self._queue_count_label, 1)
+        self._cancel_all_button = QPushButton("全部取消", self._queue_header)
+        self._cancel_all_button.setAccessibleName("取消全部工作")
+        self._cancel_all_button.clicked.connect(self._cancel_all)
+        self._cancel_all_button.hide()
+        queue_bar.addWidget(self._cancel_all_button, 0)
         self._clear_button = QPushButton("清除已完成", self._queue_header)
         self._clear_button.clicked.connect(self._model.clear_finished)
         self._clear_button.hide()
-        theme.ensure_keyboard_focus(self._clear_button)
+        theme.ensure_keyboard_focus(self._cancel_all_button, self._clear_button)
         queue_bar.addWidget(self._clear_button, 0)
         self._queue_header.hide()
         root.addWidget(self._queue_header, 0)
@@ -708,7 +799,12 @@ class MainWindow(QMainWindow):
             current = total - len(active) + 1
             waiting = sum(1 for it in items if it.status == "queued")
             stage_text = current_item.stage_text
-            if current_item.detail and current_item.status == "running":
+            # total<=0 時 stage_text 已含 detail，別重複
+            if (
+                current_item.detail
+                and current_item.status == "running"
+                and current_item.total > 0
+            ):
                 stage_text = f"{stage_text}　{current_item.detail}"
             self._active_stage.update_progress(
                 current_item.job.video_path.name,
@@ -729,10 +825,13 @@ class MainWindow(QMainWindow):
         self._stage.show()
 
         running_n = sum(1 for it in items if it.status == "running")
+        queued_n = sum(1 for it in items if it.status == "queued")
         text = f"佇列 {len(items)} 支"
         if running_n:
             text += f" · {running_n} 處理中"
         self._queue_count_label.setText(text)
+        # 「全部取消」只在有排隊中的工作時出現（單一進行中由場景的取消鈕負責）
+        self._cancel_all_button.setVisible(queued_n >= 1)
         self._queue_header.show()
         self._job_list.show()
 
@@ -752,9 +851,15 @@ class MainWindow(QMainWindow):
         self._clear_button.setVisible(visible)
 
     def _update_window_title(self) -> None:
-        """視窗標題帶總進度：處理中 k/n（目前工作 percent%）；全部結束還原。"""
+        """視窗標題帶總進度：處理中 k/n（目前工作 percent%）；全部結束還原。
+
+        Dock 圖示 badge 同步顯示未完成件數（Qt 6.5+，macOS 原生預期）。
+        """
         items = [self._model.item(row) for row in range(self._model.rowCount())]
         active = [it for it in items if it.status in ("running", "queued")]
+        app = QGuiApplication.instance()
+        if app is not None and hasattr(app, "setBadgeNumber"):
+            app.setBadgeNumber(len(active))
         if not active:
             if self._title_state is not None:
                 self._title_state = None
@@ -809,6 +914,86 @@ class MainWindow(QMainWindow):
         job_ids = self._model.add_jobs(jobs)
         for job_id, job in zip(job_ids, jobs):
             self._worker.enqueue(job_id, job, self._engine_settings)
+        # 本批選項確認條：把「這批用了什麼設定」攤在眼前，還能後悔
+        self._last_batch_ids = job_ids
+        self._show_batch_bar()
+
+    # ---- 本批選項確認條 ----
+
+    def _batch_summary_text(self) -> str:
+        items = [self._model.item_by_id(i) for i in self._last_batch_ids]
+        items = [it for it in items if it is not None]
+        if not items:
+            return ""
+        job = items[0].job
+        parts = [dict(LANG_OPTIONS).get(job.source_lang, job.source_lang)]
+        if job.bilingual:
+            parts.append("雙語")
+        if job.burn_in:
+            parts.append("燒錄")
+        return f"已加入 {len(items)} 支影片：{' · '.join(parts)}"
+
+    def _show_batch_bar(self) -> None:
+        self._close_batch_bar()
+        bar = widgets.InlineBanner(self._batch_summary_text(), self.centralWidget(), tone="info")
+        bar.add_action("更改本批選項…", self._change_batch_options)
+        bar.closed.connect(self._on_batch_bar_closed)
+        # 插在 header 分隔線之後（index 0=header、1=分隔線）
+        self._root_layout.insertWidget(2, bar)
+        self._batch_bar = bar
+        # 十餘秒後自動收起（timer 掛在 bar 上，bar 銷毀即失效）
+        timer = QTimer(bar)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda b=bar: self._close_batch_bar_if(b))
+        timer.start(12000)
+
+    def _on_batch_bar_closed(self) -> None:
+        bar = self.sender()
+        if self._batch_bar is bar:
+            self._batch_bar = None
+        if isinstance(bar, QWidget):
+            self._root_layout.removeWidget(bar)
+            bar.deleteLater()
+
+    def _close_batch_bar_if(self, bar: widgets.InlineBanner) -> None:
+        if self._batch_bar is bar:
+            self._close_batch_bar()
+
+    def _close_batch_bar(self) -> None:
+        bar, self._batch_bar = self._batch_bar, None
+        if bar is not None:
+            self._root_layout.removeWidget(bar)
+            bar.deleteLater()
+
+    def _change_batch_options(self) -> None:
+        """重排這批仍在等待中的影片：以新選項移除→重建（重用既有安全原語）。"""
+        items = [
+            it
+            for i in self._last_batch_ids
+            if (it := self._model.item_by_id(i)) is not None and it.status == "queued"
+        ]
+        if not items:
+            return  # 全部已開始或結束，來不及改
+        dialog = BatchOptionsDialog(items[0].job, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        lang, bilingual, burn = dialog.values()
+        engine_settings = settings_dialog.load_engine_settings()
+        new_jobs = []
+        for it in items:
+            self._worker.remove_queued(it.job_id)
+            self._model.remove_job(it.job_id)
+            new_jobs.append(
+                dataclasses.replace(
+                    it.job, source_lang=lang, bilingual=bilingual, burn_in=burn
+                )
+            )
+        ids = self._model.add_jobs(new_jobs)
+        for job_id, job in zip(ids, new_jobs):
+            self._worker.enqueue(job_id, job, engine_settings)
+        self._last_batch_ids = ids
+        if self._batch_bar is not None:
+            self._batch_bar.set_message(self._batch_summary_text())
 
     # ---- 佇列列操作 ----
 
@@ -846,6 +1031,15 @@ class MainWindow(QMainWindow):
 
     def _on_cancel_current(self) -> None:
         """處理中場景的「取消目前工作」。"""
+        self._worker.request_cancel_current()
+
+    def _cancel_all(self) -> None:
+        """佇列標頭的「全部取消」：排隊中的直接標取消，進行中的送取消旗標。"""
+        for row in range(self._model.rowCount()):
+            item = self._model.item(row)
+            if item.status == "queued":
+                self._worker.remove_queued(item.job_id)
+                self._model.set_status(item.job_id, "cancelled")
         self._worker.request_cancel_current()
 
     # ---- 系統通知與播報 ----
@@ -897,9 +1091,11 @@ class MainWindow(QMainWindow):
 
     def _on_job_cancelled(self, job_id: int) -> None:
         item = self._model.item_by_id(job_id)
+        # 「全部取消」已先標過 cancelled：worker 稍後 dequeue 的補發事件不重複播報
+        already_cancelled = item is not None and item.status == "cancelled"
         self._model.set_status(job_id, "cancelled")
         # 取消可能不是使用者親手按的（例如關窗中止），播報但不發系統通知
-        if item is not None:
+        if item is not None and not already_cancelled:
             self._announce(f"{item.job.video_path.name} 已取消")
 
     # ---- 首次設定：歡迎頁同意 → GGUF + whisper 合併下載 ----

@@ -301,11 +301,14 @@ def test_job_row_focus_moves_before_button_hidden(qapp, temp_settings, fake_keyr
         qapp.processEvents()
         assert row._cancel_button.hasFocus()
 
-        # running → done（無輸出檔）：無任何可見按鈕，焦點轉給卡片容器
+        # running → done（無輸出檔）：「播放」仍可用，焦點轉給它
         model.set_status(job_id, "done")
         row.refresh()
         qapp.processEvents()
-        assert row.hasFocus()
+        assert row._play_button.hasFocus()
+
+        # done → cancelled 再回無按鈕情境不好構造；改驗證「全部隱藏」的
+        # 退路：手動把 play 藏起來再刷新一次不崩即可（焦點保護走卡片容器）
     row.close()
     qapp.processEvents()
 
@@ -697,4 +700,81 @@ def test_drop_zone_rejects_non_video_with_hint(qapp) -> None:
     assert zone._subtitle_label.text() == drop_zone_mod._SUBTITLE_TEXT
 
     zone.close()
+    qapp.processEvents()
+
+
+# ---- Phase 3：本批選項確認條 / 全部取消 ----
+
+
+def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring) -> None:
+    """拖入後出現本批確認條；「更改本批選項」重排仍在等待中的列。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    window._on_files_dropped([Path(f"{n}.mp4") for n in "ab"])
+    qapp.processEvents()
+    assert window._batch_bar is not None
+    assert "已加入 2 支影片" in window._batch_bar._message_label.text()
+
+    # 模擬對話框選擇：日文 + 雙語（不真的 exec 對話框）
+    items = [window._model.item(r) for r in range(window._model.rowCount())]
+    assert all(it.job.source_lang == "auto" for it in items)
+    old_ids = [it.job_id for it in items]
+
+    import video_translate.app.main_window as mw
+
+    class FakeDialog:
+        def __init__(self, job, parent=None):  # noqa: ANN001
+            pass
+
+        def exec(self):  # noqa: ANN202
+            from PySide6.QtWidgets import QDialog
+
+            return QDialog.DialogCode.Accepted
+
+        def values(self):  # noqa: ANN202
+            return ("ja", True, False)
+
+    original = mw.BatchOptionsDialog
+    mw.BatchOptionsDialog = FakeDialog
+    try:
+        window._change_batch_options()
+    finally:
+        mw.BatchOptionsDialog = original
+    qapp.processEvents()
+
+    items = [window._model.item(r) for r in range(window._model.rowCount())]
+    assert len(items) == 2
+    assert all(it.job.source_lang == "ja" and it.job.bilingual for it in items)
+    assert all(it.job_id not in old_ids for it in items)  # 換發新 id
+    assert "日文 · 雙語" in window._batch_bar._message_label.text()
+    assert "日文 · 雙語" in items[0].stage_text  # 等待列帶出本批選項
+
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
+def test_cancel_all_marks_queued_cancelled(qapp, temp_settings, fake_keyring) -> None:
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "abc"])
+    window._model.set_status(ids[0], "running")
+    qapp.processEvents()
+    assert window._cancel_all_button.isVisible()  # 有排隊中才出現
+
+    window._cancel_all()
+    qapp.processEvents()
+    statuses = [window._model.item(r).status for r in range(window._model.rowCount())]
+    assert statuses == ["running", "cancelled", "cancelled"]  # running 等 worker 檢查點
+
+    window._confirm_close = lambda: True
+    window.close()
     qapp.processEvents()

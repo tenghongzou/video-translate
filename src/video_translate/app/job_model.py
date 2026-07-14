@@ -30,13 +30,17 @@ STATUS_LABELS: dict[str, str] = {
 # error/cancelled 留在佇列讓使用者看到原因並可重試
 FINISHED_STATUSES = ("done", "error", "cancelled")
 
+# 敘事式階段文案：對非技術使用者說「正在做什麼」，不是管線術語
 STAGE_LABELS: dict[str, str] = {
-    "transcribe": "語音辨識",
-    "translate": "翻譯",
-    "verify": "繁中驗證",
-    "write": "寫出字幕",
-    "burn": "燒錄影片",
+    "transcribe": "正在聽取語音",
+    "translate": "正在翻譯",
+    "verify": "正在校對繁中",
+    "write": "正在寫出字幕",
+    "burn": "正在燒錄影片",
 }
+
+# 等待列顯示的非預設選項標籤（預設值不顯示，避免雜訊）
+_QUEUED_OPTION_LANGS: dict[str, str] = {"ja": "日文", "en": "英文", "zh": "中文直通"}
 
 # 各階段對應的全域進度區間（%）——權重貼近實際耗時（語音辨識常占八成時間）
 _STAGE_SPANS: dict[str, tuple[int, int]] = {
@@ -170,9 +174,20 @@ class JobItem:
 
     @property
     def stage_text(self) -> str:
-        """列上顯示的階段文字，如「翻譯 42/120 句 · 約剩 3 分鐘」。"""
+        """列上顯示的階段文字，如「正在翻譯 42/120 句 · 約剩 3 分鐘」。
+
+        等待列會帶出非預設的本批選項（語言/雙語/燒錄）——選項是拖入
+        當下的快照，列上看得到才驗證得了「這批用了什麼設定」。
+        """
         if self.status == "queued":
-            return "等待中"
+            parts = ["等待中"]
+            if self.job.source_lang in _QUEUED_OPTION_LANGS:
+                parts.append(_QUEUED_OPTION_LANGS[self.job.source_lang])
+            if self.job.bilingual:
+                parts.append("雙語")
+            if self.job.burn_in:
+                parts.append("燒錄")
+            return " · ".join(parts)
         if self.status == "done":
             text = f"完成 → {self.output_path.name}" if self.output_path else "完成"
             if self.burn_note:
