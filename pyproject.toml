@@ -12,7 +12,6 @@ dependencies = [
     "llama-cpp-python>=0.3",
     # ≥6.8：QAccessibleAnnouncementEvent（VoiceOver 播報）需要，低於此版播報會無聲失效
     "PySide6>=6.8",
-    "PySide6-Fluent-Widgets>=1.5",
     "keyring>=25",
     "platformdirs>=4",
     "pyyaml>=6",

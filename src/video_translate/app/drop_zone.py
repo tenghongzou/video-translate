@@ -19,9 +19,8 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import QFileDialog, QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import FluentIcon, IconWidget, isDarkTheme, qconfig, themeColor
 
-from video_translate.app import theme
+from video_translate.app import icons, theme, tokens
 from video_translate.core.types import VIDEO_EXTENSIONS
 
 # 拒絕提示顯示秒數（拖入非影片檔時的次標訊息）
@@ -32,13 +31,17 @@ _REJECT_HINT = "只能加入影片檔（mp4、mkv、mov 等）"
 
 
 def _border_color() -> str:
-    """常態虛線邊框色：對實際落底色（淺 #FFFFFF／深 macOS window ≈#323232）皆達 3:1。"""
-    return "#8C8C8C" if isDarkTheme() else "#767676"
+    """常態虛線邊框色：對實際落底色（淺 #F5F5F7／深 #1E1E20）皆達 3:1。"""
+    return "#8C8C8C" if tokens.is_dark() else "#767676"
 
 
 def _secondary_text_color() -> str:
     """次要文字灰：依主題挑達對比標準的灰階。"""
     return theme.secondary_text_color()
+
+
+def _accent_color() -> QColor:
+    return QColor(tokens.color("accent"))
 
 
 def _extract_video_paths(mime) -> list[Path]:
@@ -76,7 +79,7 @@ class DropZone(QWidget):
         layout.addStretch(1)
 
         # 影片圖示：常態跟隨次要文字色，drag-over / 聚焦時換主題色
-        self._icon = IconWidget(FluentIcon.VIDEO, self)
+        self._icon = QLabel(self)
         self._icon.setFixedSize(32, 32)
         layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -104,8 +107,8 @@ class DropZone(QWidget):
         self._hint_timer.timeout.connect(self._restore_subtitle)
 
         self._apply_palette()
-        # 主題切換時重染圖示與次標（receiver 銷毀時 Qt 會自動斷線）
-        qconfig.themeChanged.connect(self._apply_palette)
+        # 主題切換時重染圖示與次標（bound method，receiver 銷毀時 Qt 自動斷線）
+        tokens.subscribe_color_scheme(self._apply_palette)
 
     # ---- 拖放 ----
 
@@ -194,8 +197,8 @@ class DropZone(QWidget):
 
     def _update_icon(self) -> None:
         """圖示顏色：drag-over / 聚焦時用主題色，常態跟隨次要文字色。"""
-        color = themeColor() if (self._active or self.hasFocus()) else QColor(_secondary_text_color())
-        self._icon.setIcon(FluentIcon.VIDEO.icon(color=QColor(color)))
+        color = tokens.color("accent") if (self._active or self.hasFocus()) else _secondary_text_color()
+        self._icon.setPixmap(icons.pixmap("film", color, 32))
 
     def focusInEvent(self, event: QFocusEvent) -> None:
         self._update_icon()
@@ -212,15 +215,15 @@ class DropZone(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self._active:
             # drag-over：主題色 + 加粗到 3px（不只靠顏色區分）
-            pen = QPen(themeColor())
+            pen = QPen(_accent_color())
             pen.setWidth(3)
             pen.setStyle(Qt.PenStyle.DashLine)
-            fill = QColor(themeColor())
+            fill = _accent_color()
             fill.setAlpha(20)
             painter.setBrush(fill)
         elif self.hasFocus():
             # 鍵盤聚焦：實線 focus ring（主題色）
-            pen = QPen(themeColor())
+            pen = QPen(_accent_color())
             pen.setWidth(2)
             pen.setStyle(Qt.PenStyle.SolidLine)
         else:
@@ -229,4 +232,4 @@ class DropZone(QWidget):
             pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         rect = self.rect().adjusted(6, 6, -6, -6)
-        painter.drawRoundedRect(rect, 12, 12)
+        painter.drawRoundedRect(rect, tokens.RADIUS_DROPZONE, tokens.RADIUS_DROPZONE)
