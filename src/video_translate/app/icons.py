@@ -42,6 +42,8 @@ _PATHS: dict[str, str] = {
     ),
     # 關閉／取消
     "x": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    # 完成勾號（完成場景）
+    "check": '<polyline points="20 6 9 17 4 12"/>',
     # 移除（垃圾桶）
     "trash": (
         '<polyline points="3 6 5 6 21 6"/>'

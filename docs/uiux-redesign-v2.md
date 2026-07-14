@@ -166,11 +166,11 @@ spacing: 4/8/12/16/20/24（4pt 網格）；radius: control 6 / card 10 / dropzon
   InfoBar 換嵌入式 `widgets.InlineBanner`；列按鈕 icon 化（自備 SVG 圖示集 `icons.py`）
 - 新色系：處理中=品牌紫、cancelled 黃改琥珀；WCAG 對比以測試常駐把關（test_theme.py）
 
-### Phase 2 — 場景骨架（~1.5–2 週）
-- QStackedWidget 四場景：初次設定／空投遞／處理中／完成
-- 首次旅程重寫：歡迎頁（價值主張＋隱私賣點＋磁碟/時間預估）→ 明確同意 → GGUF + whisper **合併下載**單一敘事；語言=中文時不顯示下載
-- 自繪環形進度 widget；Header 上移、引擎選單移入設定、狀態膠囊合併三個健康訊息載體、移除底部工具列與狀態列
-- 現有 model/worker/signal 全部保留接線
+### Phase 2 — 場景骨架（~1.5–2 週）🔶 骨架已完成（2a）
+- ✅ 場景狀態機：空投遞（DropZone 撐滿）／處理中（ActiveStage 環形進度＋佇列摘要＋取消）／完成（DoneStage 結果摘要＋重試全部失敗＋字幕使用提示）
+- ✅ 自繪環形進度（widgets.RingProgress）；Header 上移（任務選項＋引擎狀態點＋短文字＋齒輪）；引擎選單移入設定對話框；移除底部工具列與 QStatusBar；佇列區段標頭（計數＋清除已完成）；佇列非空時整窗接受拖入
+- ✅ 現有 model/worker/signal 全部保留接線
+- ⬜ 2b 待做：首次旅程重寫——歡迎頁（價值主張＋隱私賣點＋磁碟/時間預估）→ 明確同意 → GGUF + whisper **合併下載**單一敘事（目前仍是 SetupCard 卡片形式）
 
 ### Phase 3 — 時間誠實與批次層（~1 週）
 - 剩餘時間估算（已處理音訊時長外推）；敘事式階段文案（「正在聽懂 12:30／45:00」）

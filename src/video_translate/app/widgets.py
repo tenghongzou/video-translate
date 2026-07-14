@@ -6,8 +6,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -101,6 +101,54 @@ class SlimProgressBar(QProgressBar):
                 painter.drawRoundedRect(
                     QRectF(0, y, width * ratio, self._BAR_HEIGHT), radius, radius
                 )
+
+
+class RingProgress(QWidget):
+    """環形進度（0–100）：處理中場景的視覺主角，中央顯示百分比。"""
+
+    _THICKNESS = 6
+
+    def __init__(self, diameter: int = 96, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(diameter, diameter)
+        self._percent = 0
+
+    def set_percent(self, percent: int) -> None:
+        percent = max(0, min(100, percent))
+        if percent != self._percent:
+            self._percent = percent
+            self.update()
+
+    def percent(self) -> int:
+        return self._percent
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        half = self._THICKNESS / 2
+        rect = QRectF(self.rect()).adjusted(half + 1, half + 1, -half - 1, -half - 1)
+
+        track_pen = QPen(_rgba(tokens.color("progress-track")))
+        track_pen.setWidthF(self._THICKNESS)
+        painter.setPen(track_pen)
+        painter.drawEllipse(rect)
+
+        if self._percent > 0:
+            arc_pen = QPen(QColor(tokens.color("accent")))
+            arc_pen.setWidthF(self._THICKNESS)
+            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(arc_pen)
+            # 12 點鐘方向起、順時針（Qt 角度單位是 1/16 度，逆時針為正）
+            painter.drawArc(rect, 90 * 16, -int(self._percent / 100 * 360 * 16))
+
+        font = QFont(self.font())
+        font.setPointSize(max(12, self.height() // 5))
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(tokens.color("text-primary")))
+        painter.drawText(
+            self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self._percent}%"
+        )
 
 
 class StatusDot(QWidget):
