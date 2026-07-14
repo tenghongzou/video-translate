@@ -14,6 +14,21 @@ import multiprocessing
 import sys
 
 
+def _force_utf8_streams() -> None:
+    """把 stdout/stderr 轉成 UTF-8（errors="replace"）。
+
+    Windows 繁中 locale 的主控台是 cp950，--self-check / --cli 會 print 中文
+    （opencc 轉換結果、pipeline 進度），直接寫 cp950 會 UnicodeEncodeError 崩潰。
+    凍結後的 windowed 產物 stdout 可能為 None，故逐一防呆。macOS 上 stream 本就
+    UTF-8，reconfigure 無害。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def _self_check() -> int:
     failures: list[str] = []
 
@@ -79,6 +94,8 @@ if __name__ == "__main__":
     # 凍結後相依若 spawn 子行程，子行程會重新執行本進入點——
     # 沒有這行就會多開一個 GUI 視窗並互等卡死
     multiprocessing.freeze_support()
+
+    _force_utf8_streams()
 
     if "--self-check" in sys.argv[1:]:
         sys.exit(_self_check())

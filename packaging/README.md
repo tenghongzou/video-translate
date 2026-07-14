@@ -1,6 +1,6 @@
-# 打包（macOS）
+# 打包
 
-## 建置
+## 建置（macOS）
 
 ```bash
 # 需求：.venv 已安裝專案相依 + pyinstaller（>= 6.21，支援 Python 3.14）
@@ -10,9 +10,26 @@ scripts/build_macos.sh
 產出 `dist/VideoTranslate.app`（onedir + windowed，Apple Silicon 上為 arm64）。
 中間產物在 `build/`，重跑會自動覆蓋（`--noconfirm`）。
 
+## 建置（Windows）
+
+```powershell
+# 需求：.venv 已安裝專案相依 + pyinstaller（>= 6.21）
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+```
+
+產出 `dist\VideoTranslate\VideoTranslate.exe`（onedir + windowed）。首次會自動
+以 `scripts\make_icon_win.py` 產生 `packaging\VideoTranslate.ico`（與 macOS 同一套
+SVG）。spec 為 `packaging\VideoTranslate.win.spec`，與 macOS 版差異：無 BUNDLE、
+keyring 後端改 `keyring.backends.Windows`、圖示用 `.ico`、Qt 修剪路徑改 Windows
+佈局。約 366 MB。
+
+> `scripts\build_windows.ps1` 刻意保持純 ASCII——Windows PowerShell 5.1 以 ANSI
+> code page（繁中為 cp950）讀 `.ps1`，非 ASCII 註解會讓解析崩潰。
+
 ## 驗證
 
 ```bash
+# macOS —
 # 1) 相依自我檢查（永久診斷功能）：驗證 opencc 字典、faster-whisper、
 #    ctranslate2、PySide6 與 SVG 圖示 render、PyAV 在 bundle 內可用
 dist/VideoTranslate.app/Contents/MacOS/VideoTranslate --self-check
@@ -21,6 +38,17 @@ dist/VideoTranslate.app/Contents/MacOS/VideoTranslate --self-check
 QT_QPA_PLATFORM=offscreen dist/VideoTranslate.app/Contents/MacOS/VideoTranslate
 # windowed app 雙擊時看不到 stdout；從終端機直接執行上述路徑可看 stderr
 ```
+
+```powershell
+# Windows — windowed exe 不阻塞 shell 也不回傳 exit code 到 $LASTEXITCODE，
+# 用 Start-Process -Wait -PassThru 並把輸出導向檔案才看得到：
+$p = Start-Process dist\VideoTranslate\VideoTranslate.exe --self-check `
+  -Wait -PassThru -RedirectStandardOutput sc.out.txt -RedirectStandardError sc.err.txt
+"$($p.ExitCode)"; Get-Content sc.out.txt   # 應為 0 與各項 OK
+# GUI 煙霧測試：$env:QT_QPA_PLATFORM="offscreen" 後啟動，數秒後 Stop-Process
+```
+（launcher.py 啟動時把 stdout/stderr reconfigure 成 UTF-8，故上述診斷在 cp950
+主控台也不會 UnicodeEncodeError。）
 
 ## Spec 重點（`packaging/VideoTranslate.spec`）
 
