@@ -16,7 +16,12 @@ from video_translate.core.translator.claude import (
     parse_translations,
 )
 from video_translate.core.translator.fallback import FallbackEngine
-from video_translate.core.translator.local import LocalEngine, build_prompt, clean_response
+from video_translate.core.translator.local import (
+    LocalEngine,
+    build_prompt,
+    clean_response,
+    sanitize_translation,
+)
 from video_translate.core.types import EngineSettings
 
 
@@ -101,6 +106,27 @@ class TestClaudeParseTranslations:
             parse_translations('{"other": []}', 1)
 
 
+class TestSanitizeTranslation:
+    def test_normal_translation_kept(self):
+        assert sanitize_translation("翻譯：「你好」", "hello") == "你好"
+
+    def test_empty_falls_back_to_source(self):
+        assert sanitize_translation("   ", "hello") == "hello"
+
+    def test_newlines_collapsed_to_single_line(self):
+        # 字幕必須單行，多行輸出會破壞 SRT 結構
+        assert sanitize_translation("你好\n世界", "hello world") == "你好 世界"
+
+    def test_runaway_output_falls_back_to_source(self):
+        # 逐段模型拿到句尾碎片會離題寫解釋長文（實測 e2e 抓到）
+        essay = "這段文字似乎是混合文本，可以嘗試以下修正方法：" * 30
+        assert sanitize_translation(essay, "translation.") == "translation."
+
+    def test_reasonable_growth_allowed(self):
+        # 短原文的合理譯文不受倍數限制誤殺（min 門檻 80 字）
+        assert sanitize_translation("你好，今天過得如何？", "Hi") == "你好，今天過得如何？"
+
+
 class TestFactory:
     def test_local(self):
         engine = create_engine("local", EngineSettings())
@@ -108,7 +134,12 @@ class TestFactory:
         assert isinstance(engine, TranslationEngine)
         assert engine.name == "local"
 
-    def test_claude_wrapped_with_local_fallback(self):
+    def test_claude_wrapped_with_local_fallback(self, monkeypatch, tmp_path):
+        # 固定為「內置模型未下載」情境，備援才會是 LocalEngine
+        # （已下載時的 EmbeddedEngine 分支見 test_embedded.py）
+        from video_translate.core import model_store
+
+        monkeypatch.setattr(model_store, "gguf_dir", lambda: tmp_path / "empty")
         engine = create_engine("claude", EngineSettings(claude_api_key="sk-test"))
         assert isinstance(engine, FallbackEngine)
         assert isinstance(engine, TranslationEngine)

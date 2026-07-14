@@ -28,7 +28,6 @@ STATUS_LABELS: dict[str, str] = {
 FINISHED_STATUSES = ("done", "error", "cancelled")
 
 STAGE_LABELS: dict[str, str] = {
-    "extract": "抽取音訊",
     "transcribe": "語音辨識",
     "translate": "翻譯中",
     "verify": "繁中驗證",
@@ -38,8 +37,7 @@ STAGE_LABELS: dict[str, str] = {
 
 # 各階段對應的全域進度區間（%）
 _STAGE_SPANS: dict[str, tuple[int, int]] = {
-    "extract": (0, 5),
-    "transcribe": (5, 50),
+    "transcribe": (0, 50),
     "translate": (50, 85),
     "verify": (85, 88),
     "write": (88, 90),

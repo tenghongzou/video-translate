@@ -1,12 +1,14 @@
-"""ffmpeg 抽取音訊。"""
+"""ffmpeg 偵測（僅燒錄字幕功能需要）。
+
+核心字幕流程的音訊解碼走 faster-whisper 內建的 PyAV，
+不需要外部 ffmpeg；此模組只服務 burn.py 的燒錄功能。
+"""
 
 from __future__ import annotations
 
 import shutil
-import subprocess
-from pathlib import Path
 
-_INSTALL_HINT = """找不到 ffmpeg，請先安裝：
+_INSTALL_HINT = """燒錄字幕需要 ffmpeg，請先安裝：
   macOS:   brew install ffmpeg
   Windows: winget install ffmpeg
   Linux:   sudo apt install ffmpeg"""
@@ -22,29 +24,3 @@ class FfmpegNotFoundError(RuntimeError):
 def find_ffmpeg() -> str | None:
     """回傳 ffmpeg 執行檔路徑，找不到回傳 None。"""
     return shutil.which("ffmpeg")
-
-
-def extract_audio(video: Path, out_wav: Path) -> Path:
-    """抽取影片音軌為 16kHz mono PCM wav（覆寫既有輸出）。"""
-    ffmpeg = find_ffmpeg()
-    if ffmpeg is None:
-        raise FfmpegNotFoundError()
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(video),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "wav",
-            str(out_wav),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    return out_wav

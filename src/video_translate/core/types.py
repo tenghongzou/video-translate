@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import Callable
 
 # 進度回呼：(stage, done, total, detail)
-# stage ∈ {"extract", "transcribe", "translate", "verify", "write"}
+# stage ∈ {"transcribe", "translate", "verify", "write", "burn"}
 ProgressCallback = Callable[[str, int, int, str], None]
 
 # 取消檢查：回傳 True 表示應中止（pipeline 應丟出 JobCancelled）
 CancelCheck = Callable[[], bool]
 
-STAGES = ("extract", "transcribe", "translate", "verify", "write", "burn")
+STAGES = ("transcribe", "translate", "verify", "write", "burn")
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".flv"}
 

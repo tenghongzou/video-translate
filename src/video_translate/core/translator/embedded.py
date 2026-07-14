@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from ..types import EngineSettings
 from .base import TranslationEngine, TranslationError
-from .local import build_prompt, clean_response
+from .local import build_prompt, sanitize_translation
 
 # Hunyuan-MT 官方建議推論參數
 _SAMPLING = {"temperature": 0.7, "top_k": 20, "top_p": 0.6, "repeat_penalty": 1.05}
@@ -54,8 +54,7 @@ class EmbeddedEngine(TranslationEngine):
             content = resp["choices"][0]["message"]["content"] or ""
         except Exception as exc:  # noqa: BLE001 - llama.cpp 例外型別不穩定
             raise TranslationError(f"內置引擎翻譯失敗：{exc}") from exc
-        cleaned = clean_response(content)
-        return cleaned if cleaned else line  # 空回應以原文 fallback
+        return sanitize_translation(content, line)  # 空回應/離題以原文 fallback
 
     def _ensure_loaded(self):  # noqa: ANN202
         if self._llama is None:
