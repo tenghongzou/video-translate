@@ -96,3 +96,47 @@ def test_write_vtt_fallback_to_source_text(tmp_path):
 
     content = path.read_text(encoding="utf-8")
     assert "raw text" in content
+
+
+# ---- 字幕前 N 句預覽 ----
+
+
+class TestPreviewCues:
+    def test_srt_first_cues(self, tmp_path) -> None:
+        from video_translate.core.subtitle import preview_cues, write_srt
+        from video_translate.core.types import Segment
+
+        path = tmp_path / "a.zh-TW.srt"
+        segments = [
+            Segment(start=i * 65.0, end=i * 65.0 + 2, text=f"line{i}", translation=f"譯{i}")
+            for i in range(15)
+        ]
+        write_srt(segments, path)
+        cues = preview_cues(path, limit=10)
+        assert len(cues) == 10
+        assert cues[0] == ("0:00", "譯0")
+        assert cues[1][0] == "1:05"
+
+    def test_vtt_first_cues(self, tmp_path) -> None:
+        from video_translate.core.subtitle import preview_cues, write_vtt
+        from video_translate.core.types import Segment
+
+        path = tmp_path / "a.zh-TW.vtt"
+        segments = [
+            Segment(start=3700.0, end=3702.0, text="hello", translation="哈囉"),
+            Segment(start=3705.0, end=3707.0, text="world", translation="世界"),
+        ]
+        write_vtt(segments, path, bilingual=True)
+        cues = preview_cues(path, limit=10)
+        assert cues[0] == ("1:01:40", "哈囉\nhello")
+        assert len(cues) == 2
+
+    def test_empty_file_raises(self, tmp_path) -> None:
+        import pytest
+
+        from video_translate.core.subtitle import preview_cues
+
+        path = tmp_path / "empty.srt"
+        path.write_text("", encoding="utf-8")
+        with pytest.raises(ValueError):
+            preview_cues(path)

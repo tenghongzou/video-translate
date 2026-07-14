@@ -44,17 +44,18 @@ def qapp():
 
 
 @pytest.fixture(autouse=True)
-def no_model_download(monkeypatch):
-    """煙霧測試不碰網路：內置模型與 whisper 一律視為已下載。
+def no_model_download(monkeypatch, tmp_path):
+    """煙霧測試不碰網路也不碰真實資料目錄。
 
-    預設引擎是 embedded，模型缺失會走首次設定（歡迎頁）或自動下載
-    （GgufDownloadWorker）——測試必須擋掉，也讓場景測試不受
-    測試機是否真的下載過模型影響。
+    - 內置模型與 whisper 一律視為已下載（避免走首次設定/自動下載）
+    - 待續跑佇列導向 tmp（關窗持久化不得污染使用者的 pending_queue.json）
     """
+    from video_translate.app import queue_store
     from video_translate.core import asr, model_store
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
     monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
+    monkeypatch.setattr(queue_store, "pending_path", lambda: tmp_path / "pending_queue.json")
 
 
 @pytest.fixture()
@@ -778,3 +779,67 @@ def test_cancel_all_marks_queued_cancelled(qapp, temp_settings, fake_keyring) ->
     window._confirm_close = lambda: True
     window.close()
     qapp.processEvents()
+
+
+# ---- Phase 4：佇列持久化（關窗暫停、開窗續跑）----
+
+
+def test_queue_persists_across_close_and_restores(
+    qapp, temp_settings, fake_keyring, tmp_path, monkeypatch
+) -> None:
+    from video_translate.app import queue_store
+    from video_translate.app.main_window import MainWindow
+
+    # 影片檔要真的存在（load_pending 會略過不存在的）
+    videos = []
+    for name in ("a.mp4", "b.mp4"):
+        p = tmp_path / name
+        p.write_bytes(b"fake")
+        videos.append(p)
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    ids = window._model.add_jobs(
+        [Job(video_path=v, source_lang="ja", bilingual=True) for v in videos]
+    )
+    window._model.set_status(ids[0], "running")
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+    saved = queue_store.load_pending()
+    assert [j.video_path.name for j in saved] == ["a.mp4", "b.mp4"]  # running 也要保存
+    assert saved[0].source_lang == "ja" and saved[0].bilingual
+
+    # 新視窗：自動恢復並清掉待續跑檔
+    window2 = MainWindow()
+    window2.show()
+    qapp.processEvents()
+    assert window2._model.rowCount() == 2
+    assert window2._model.item(0).status == "queued"
+    assert not queue_store.pending_path().exists()
+
+    window2._confirm_close = lambda: True
+    window2.close()
+    qapp.processEvents()
+    # 關第二個視窗（仍有 2 支 queued）→ 又存回去；清掉避免影響後續
+    assert len(queue_store.load_pending()) == 2
+    queue_store.clear()
+
+
+def test_queue_store_skips_missing_video(tmp_path, monkeypatch) -> None:
+    from video_translate.app import queue_store
+
+    monkeypatch.setattr(queue_store, "pending_path", lambda: tmp_path / "pending.json")
+    existing = tmp_path / "here.mp4"
+    existing.write_bytes(b"x")
+    queue_store.save_pending(
+        [Job(video_path=existing), Job(video_path=tmp_path / "gone.mp4")]
+    )
+    loaded = queue_store.load_pending()
+    assert [j.video_path.name for j in loaded] == ["here.mp4"]
+
+    # 壞檔回空清單
+    queue_store.pending_path().write_text("not json", encoding="utf-8")
+    assert queue_store.load_pending() == []

@@ -179,11 +179,13 @@ spacing: 4/8/12/16/20/24（4pt 網格）；radius: control 6 / card 10 / dropzon
 - ✅ 完成列「播放」（播放器自動載入旁邊的 .srt）＋「在資料夾顯示」＋完成場景使用提示
 - ✅ Dock 圖示 badge（未完成件數，Qt setBadgeNumber）
 
-### Phase 4 — 品質閉環與長線（可後做）
-- 字幕前 10 句預覽（品質信任的最小可行版本）
-- 展開式佇列清單（方向 B 基因）、佇列持久化（關窗改「暫停，下次續跑」敘事）
-- ASR 快取 → 重試只重跑失敗階段（UI 標示「將從翻譯階段續跑」）
-- App icon、SF Symbols 風格圖示集、錯誤對照表擴充（OSError/HTTP 狀態碼）
+### Phase 4 — 品質閉環與長線（可後做）🔶 部分完成
+- ✅ 字幕前 10 句預覽（完成列「預覽」icon 鈕 → 對話框；srt/vtt 皆支援）
+- ✅ 佇列持久化：關窗改「暫停並結束？下次開啟自動繼續」敘事；未完成工作存
+  pending_queue.json，開窗自動恢復＋info 橫幅；影片被移走的項目無聲略過
+- ✅ 錯誤對照表擴充（Phase 0 已做：OSError/HTTP 狀態碼）
+- ⬜ ASR 快取 → 重試只重跑失敗階段（UI 標示「將從翻譯階段續跑」）
+- ⬜ App icon（膠框＋字幕條語彙）；展開式佇列清單（方向 B 基因）
 
 ### 驗收方法（無障礙）
 系統「鍵盤導覽」開/關各走一輪純 Tab 全流程；VoiceOver 實走「拖入→處理→失敗→重試→完成」；Accessibility Inspector 查 AX tree；深淺色 Digital Color Meter 抽測邊緣色值；系統文字放大至最大驗版面。
