@@ -49,6 +49,28 @@ def test_humanize_generic_error_keeps_original() -> None:
     assert humanize_error(ValueError("bad value")) == "處理失敗：bad value"
 
 
+def test_humanize_common_os_errors() -> None:
+    import errno
+
+    # 磁碟滿（burn-in / 模型下載常見）
+    assert "磁碟空間不足" in humanize_error(OSError(errno.ENOSPC, "No space left on device"))
+    # 權限與找不到檔案
+    assert "權限" in humanize_error(PermissionError(13, "Permission denied"))
+    missing = FileNotFoundError(2, "No such file or directory")
+    missing.filename = "/tmp/a.mp4"
+    assert humanize_error(missing) == "找不到檔案：/tmp/a.mp4"
+
+
+def test_humanize_httpx_status_error() -> None:
+    import httpx
+
+    request = httpx.Request("GET", "http://x")
+    exc = httpx.HTTPStatusError(
+        "Server error '503'", request=request, response=httpx.Response(503, request=request)
+    )
+    assert humanize_error(exc) == "翻譯服務暫時無法使用，請稍後重試"
+
+
 def test_worker_emits_humanized_error(monkeypatch) -> None:
     """PipelineWorker.run 失敗時 emit 的是人話訊息。"""
     import time

@@ -142,6 +142,10 @@ class JobRowWidget(QFrame):
         top.addWidget(self._reveal_button, 0)
         layout.addLayout(top)
 
+        theme.ensure_keyboard_focus(
+            self._remove_button, self._cancel_button, self._retry_button, self._reveal_button
+        )
+
         self._progress_bar = QProgressBar(self)
         self._progress_bar.setRange(0, 100)
         # macOS 原生樣式本來就不渲染內嵌文字；百分比改併入右上狀態標籤
@@ -192,17 +196,19 @@ class JobRowWidget(QFrame):
         self._stage_label.setText(text)
         self._stage_label.setStyleSheet(f"color: {theme.detail_text_color(item.status)};")
 
-        # VoiceOver 命名（隨狀態同步更新）
+        # VoiceOver 命名（隨狀態同步更新）；description 帶階段/錯誤內容，
+        # 以卡片為落點時不必下探子元件就聽得到關鍵資訊
         self.setAccessibleName(f"{name}，{status_text}")
+        self.setAccessibleDescription(text)
         self._progress_bar.setAccessibleName(f"{name} 進度")
         self._remove_button.setAccessibleName(f"移除 {name}")
         self._cancel_button.setAccessibleName(f"取消 {name}")
         self._retry_button.setAccessibleName(f"重試 {name}")
         self._reveal_button.setAccessibleName(f"在資料夾顯示 {name}")
 
-        # 依狀態切換操作按鈕（含焦點保護）
+        # 依狀態切換操作按鈕（含焦點保護）；取消常是「不要這個了」，也給移除
         visibility = [
-            (self._remove_button, item.status == "queued"),
+            (self._remove_button, item.status in ("queued", "cancelled")),
             (self._cancel_button, item.status == "running"),
             (self._retry_button, item.status in ("error", "cancelled")),
             (self._reveal_button, item.status == "done" and item.output_path is not None),
@@ -252,6 +258,8 @@ class JobListPanel(QScrollArea):
 
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        # 捲動容器本身不收 Tab 焦點（空殼落點對鍵盤/VoiceOver 無意義，列自己可聚焦）
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         container = QWidget(self)
         self._layout = QVBoxLayout(container)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -344,6 +352,9 @@ class SetupCard(QFrame):
         self._retry_button.hide()
         bottom.addWidget(self._retry_button, 0)
         layout.addLayout(bottom)
+
+        self._busy.setAccessibleName("模型下載中")
+        theme.ensure_keyboard_focus(self._retry_button)
 
     def show_progress(self, text: str) -> None:
         """顯示一次下載進度；文字抓不到百分比時用 indeterminate 進度條。"""
@@ -452,9 +463,13 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._update_empty_state()
         self._update_clear_button()
-        # 首次設定：引擎是內置且模型還沒下載 → 顯示卡片（下載由健康檢查觸發）
-        if self._current_engine() == "embedded" and not model_store.has_gguf(
-            self._engine_settings.embedded_filename
+        # 首次設定：引擎是內置且模型還沒下載 → 顯示卡片（下載由健康檢查觸發）。
+        # 來源語言是中文時不會觸發下載（zh 直通不用翻譯引擎），卡片顯示了只會
+        # 永遠停在「準備下載…」，一併略過。
+        if (
+            self._current_engine() == "embedded"
+            and self._current_lang() != "zh"
+            and not model_store.has_gguf(self._engine_settings.embedded_filename)
         ):
             self._setup_card.show()
         self._start_health_check()
@@ -507,7 +522,7 @@ class MainWindow(QMainWindow):
         self._lang_combo = ComboBox(parent)
         for _, label in LANG_OPTIONS:
             self._lang_combo.addItem(label)
-        self._lang_combo.currentIndexChanged.connect(self._save_settings)
+        self._lang_combo.currentIndexChanged.connect(self._on_lang_changed)
         self._lang_combo.setToolTip("影片的來源語言")
         self._lang_combo.setAccessibleName("影片的來源語言")
         self._lang_combo.installEventFilter(ToolTipFilter(self._lang_combo))
@@ -537,6 +552,16 @@ class MainWindow(QMainWindow):
         self._settings_button.installEventFilter(ToolTipFilter(self._settings_button))
         self._settings_button.clicked.connect(self._open_settings_dialog)
         bar.addWidget(self._settings_button)
+
+        # macOS 鍵盤導覽關閉時 Tab 會跳過按鈕/下拉，一律明確宣告可聚焦
+        theme.ensure_keyboard_focus(
+            self._engine_combo,
+            self._lang_combo,
+            self._bilingual_check,
+            self._burn_check,
+            self._clear_button,
+            self._settings_button,
+        )
         return bar
 
     # ---- 引擎狀態色點 ----
@@ -625,10 +650,16 @@ class MainWindow(QMainWindow):
             self._job_list.show()
 
     def _update_clear_button(self) -> None:
-        """「清除已完成」只在佇列有 done 列時顯示。"""
+        """「清除已完成」只在佇列有 done 列時顯示。
+
+        按下它就會清掉最後的 done 列而讓自己消失——隱藏前若持有焦點，
+        轉給旁邊的設定鈕，避免焦點無聲丟失。
+        """
         has_done = any(
             self._model.item(row).status == "done" for row in range(self._model.rowCount())
         )
+        if not has_done and self._clear_button.hasFocus():
+            self._settings_button.setFocus()
         self._clear_button.setVisible(has_done)
 
     def _update_window_title(self) -> None:
@@ -678,8 +709,11 @@ class MainWindow(QMainWindow):
     # ---- 佇列列操作 ----
 
     def _on_remove_requested(self, job_id: int) -> None:
-        """移除排隊中的工作：worker 端標記略過，UI 直接移除該列。"""
-        self._worker.remove_queued(job_id)
+        """移除佇列列：queued 需通知 worker 略過；cancelled 只清 UI
+        （已結束的 id 不進 worker 的略過集合，避免集合殘留）。"""
+        item = self._model.item_by_id(job_id)
+        if item is not None and item.status == "queued":
+            self._worker.remove_queued(job_id)
         self._model.remove_job(job_id)
 
     def _on_cancel_requested(self, job_id: int) -> None:
@@ -744,7 +778,11 @@ class MainWindow(QMainWindow):
             self._announce(f"{name} 處理失敗：{message}")
 
     def _on_job_cancelled(self, job_id: int) -> None:
+        item = self._model.item_by_id(job_id)
         self._model.set_status(job_id, "cancelled")
+        # 取消可能不是使用者親手按的（例如關窗中止），播報但不發系統通知
+        if item is not None:
+            self._announce(f"{item.job.video_path.name} 已取消")
 
     # ---- 引擎健康檢查（背景 thread，不阻擋加入佇列）----
 
@@ -752,12 +790,19 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self._start_health_check()
 
+    def _on_lang_changed(self, *_args) -> None:  # noqa: ANN002
+        self._save_settings()
+        # 從「中文」切到其他語言時翻譯引擎才派得上用場：引擎未就緒的話
+        # 補跑健康檢查（會依結果觸發自動下載，中文期間是刻意不下載的）
+        if self._current_lang() != "zh" and self._last_health_ok is False:
+            self._start_health_check()
+
     def _start_health_check(self) -> None:
         self._health_token += 1
         token = self._health_token
         engine_name = self._current_engine()
         label = ENGINE_OPTIONS[self._engine_combo.currentIndex()][1]
-        self._health_label.setText(f"⏳ 檢查引擎「{label}」狀態…")
+        self._health_label.setText(f"檢查引擎「{label}」狀態…")
         self._set_engine_dot("checking", f"檢查引擎「{label}」狀態…")
 
         checker = HealthCheckWorker(engine_name, self._engine_settings, self)
@@ -769,9 +814,9 @@ class MainWindow(QMainWindow):
     def _on_health_result(self, token: int, engine_label: str, ok: bool, message: str) -> None:
         if token != self._health_token:
             return  # 過期結果（使用者已切換引擎）
-        icon = "✅" if ok else "⚠️"
-        # 狀態列保留當次要資訊；主要視覺是引擎旁的色點與（異常時的）InfoBar
-        self._health_label.setText(f"{icon} {engine_label}：{message}")
+        # 狀態列保留當次要資訊（不加 emoji，VoiceOver 會逐字唸圖示名）；
+        # 主要視覺是引擎旁的色點與（異常時的）InfoBar
+        self._health_label.setText(f"{engine_label}：{message}")
         self._set_engine_dot("ok" if ok else "error", f"{engine_label}：{message}")
         self._update_health_infobar(ok, message)
         # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型
@@ -845,7 +890,7 @@ class MainWindow(QMainWindow):
         if pulled:
             self._start_health_check()  # 重新檢查 → 顯示「本地引擎就緒」
         elif message and self._current_engine() == "local":
-            self._health_label.setText(f"⚠️ {message}")
+            self._health_label.setText(message)
         # pulled=False 且 message 為空＝不適用（非 Ollama／已有模型／取消），保留原訊息
 
     def _cleanup_pull_worker(self, worker: ModelPullWorker) -> None:
@@ -895,10 +940,13 @@ class MainWindow(QMainWindow):
             self._setup_card.hide()
             self._start_health_check()  # 重新檢查 → 顯示「內置引擎就緒」
         elif message:
-            # 下載失敗：卡片顯示錯誤與「重試」；InfoBar 帶「重試下載」入口
+            # 下載失敗：卡片顯示錯誤與「重試」；InfoBar 帶「重試下載」入口。
+            # 下載動輒數十分鐘，使用者多半已走開——補系統通知與 VoiceOver 播報
             self._setup_card.show_failure(message)
+            self._notify("模型下載失敗", message, QSystemTrayIcon.MessageIcon.Critical)
+            self._announce(f"模型下載失敗：{message}")
             if self._current_engine() == "embedded":
-                self._health_label.setText(f"⚠️ {message}")
+                self._health_label.setText(message)
                 self._close_health_infobar()
                 self._last_health_ok = False
                 self._show_health_infobar(message, retry_download=True)
