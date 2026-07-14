@@ -21,8 +21,8 @@ def _model_dir() -> str:
     return str(Path(user_data_dir("VideoTranslate")) / "models")
 
 
-def is_whisper_cached(model_name: str) -> bool:
-    """whisper 模型是否已下載到本機快取（供 UI 決定誠實的載入文案）。
+def _hf_cache_exists(model_name: str) -> bool:
+    """舊版 HF 快取是否存在（faster-whisper 自行下載的 layout）。
 
     model_name 含 "/" 視為完整 repo id（org/name），否則為
     faster-whisper 的短名（如 "large-v3"），對應官方 repo
@@ -32,6 +32,47 @@ def is_whisper_cached(model_name: str) -> bool:
     repo_id = model_name if "/" in model_name else f"Systran/faster-whisper-{model_name}"
     repo_dir = Path(_model_dir()) / ("models--" + repo_id.replace("/", "--"))
     return repo_dir.is_dir() and any(repo_dir.iterdir())
+
+
+def is_whisper_cached(model_name: str) -> bool:
+    """whisper 模型是否已在本機（舊版 HF 快取或 model_store 自管目錄）。"""
+    from . import model_store
+
+    return _hf_cache_exists(model_name) or model_store.has_whisper(model_name)
+
+
+def _resolve_model(
+    model_name: str,
+    on_progress: ProgressCallback,
+    should_cancel: CancelCheck | None,
+) -> str:
+    """回傳可餵給 WhisperModel 的模型參照；必要時先下載。
+
+    舊使用者的 HF 快取直接沿用；否則走 model_store 的可取消、可續傳
+    下載器（含檔案鎖，與 GUI 背景預下載同時進行也只會有一方實際下載），
+    以 bytes 進度誠實回報，取代過去「進度條卡 0% 的假死」。
+    """
+    from . import model_store
+
+    if _hf_cache_exists(model_name):
+        return model_name  # faster-whisper 自己會讀 HF 快取
+    if model_store.has_whisper(model_name):
+        return str(model_store.whisper_dir(model_name))
+
+    on_progress("transcribe", 0, 0, f"下載語音辨識模型 {model_name}…")
+
+    def download_progress(filename: str, done: int, total: int | None) -> None:
+        on_progress("transcribe", done, total or 0, f"下載語音辨識模型（{filename}）")
+
+    try:
+        path = model_store.download_whisper(
+            model_name, on_progress=download_progress, should_cancel=should_cancel
+        )
+    except model_store.DownloadCancelled as exc:
+        raise JobCancelled() from exc
+    except model_store.DownloadError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return str(path)
 
 
 def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> list[int]:
@@ -80,8 +121,9 @@ def transcribe(
     # lazy import：避免測試環境載入模型
     from faster_whisper import WhisperModel
 
+    model_ref = _resolve_model(settings.whisper_model, on_progress, should_cancel)
     model = WhisperModel(
-        settings.whisper_model,
+        model_ref,
         device="auto",
         compute_type="auto",
         download_root=_model_dir(),

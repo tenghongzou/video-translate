@@ -73,11 +73,24 @@ class TestIsWhisperCached:
 
     @pytest.fixture(autouse=True)
     def _tmp_model_dir(self, tmp_path, monkeypatch):
+        from video_translate.core import model_store
+
         monkeypatch.setattr(asr, "_model_dir", lambda: str(tmp_path))
+        # 自管目錄也導向 tmp：測試機真的下載過模型不得影響結果
+        monkeypatch.setattr(
+            model_store, "whisper_dir", lambda name: tmp_path / "whisper" / name
+        )
         return tmp_path
 
     def test_false_when_dir_missing(self):
         assert is_whisper_cached("large-v3") is False
+
+    def test_true_when_model_store_complete(self, _tmp_model_dir):
+        """model_store 自管目錄的 .complete 標記也算已快取。"""
+        dest = _tmp_model_dir / "whisper" / "large-v3"
+        dest.mkdir(parents=True)
+        (dest / ".complete").touch()
+        assert is_whisper_cached("large-v3") is True
 
     def test_false_when_dir_empty(self, _tmp_model_dir):
         (_tmp_model_dir / "models--Systran--faster-whisper-large-v3").mkdir()

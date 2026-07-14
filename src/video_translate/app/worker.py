@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 
-from video_translate.core import model_store, ollama, pipeline
+from video_translate.core import asr, model_store, ollama, pipeline
 from video_translate.core.translator import create_engine
 from video_translate.core.types import EngineSettings, Job, JobCancelled
 
@@ -320,6 +320,63 @@ class GgufDownloadWorker(QThread):
         else:  # 總大小未知：只顯示已下載大小
             text = (
                 f"下載內置模型 {self._settings.embedded_filename}："
+                f"{model_store.format_size(downloaded)}"
+            )
+        if text != self._last_text:
+            self._last_text = text
+            self.progress.emit(text)
+
+
+class WhisperDownloadWorker(QThread):
+    """語音辨識模型預下載（首次設定的步驟 2）；與 pipeline 的
+    最後防線共用 model_store 檔案鎖，同時觸發也只會有一方實際下載。"""
+
+    progress = Signal(str)  # 給首次設定卡片的顯示文字
+    done = Signal(bool, str)  # (downloaded, message)；downloaded=False 且 message 為空＝不適用/取消
+
+    def __init__(self, settings: EngineSettings, parent=None) -> None:  # noqa: ANN001
+        super().__init__(parent)
+        self._settings = settings
+        self._cancelled = False
+        self._last_text = ""
+        self._last_percent = -1
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        model_name = self._settings.whisper_model
+        # 已有快取（舊版 HF 或自管目錄）→ 不動作
+        if asr.is_whisper_cached(model_name):
+            self.done.emit(False, "")
+            return
+        self.progress.emit(f"下載語音辨識模型 {model_name}…")
+        try:
+            model_store.download_whisper(
+                model_name,
+                on_progress=self._on_download_progress,
+                should_cancel=lambda: self._cancelled,
+            )
+        except model_store.DownloadCancelled:
+            self.done.emit(False, "")
+        except model_store.DownloadError as exc:
+            self.done.emit(False, str(exc))
+        else:
+            self.done.emit(True, f"語音辨識模型 {model_name} 下載完成")
+
+    def _on_download_progress(self, filename: str, downloaded: int, total: int | None) -> None:
+        if total:
+            percent = downloaded * 100 // total
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            text = (
+                f"下載語音辨識模型 {self._settings.whisper_model}："
+                f"{percent}%（{model_store.format_size(downloaded)} / {model_store.format_size(total)}）"
+            )
+        else:
+            text = (
+                f"下載語音辨識模型 {self._settings.whisper_model}："
                 f"{model_store.format_size(downloaded)}"
             )
         if text != self._last_text:

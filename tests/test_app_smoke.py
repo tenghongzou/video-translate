@@ -45,14 +45,16 @@ def qapp():
 
 @pytest.fixture(autouse=True)
 def no_model_download(monkeypatch):
-    """煙霧測試不碰網路：內置模型一律視為已下載。
+    """煙霧測試不碰網路：內置模型與 whisper 一律視為已下載。
 
-    預設引擎是 embedded，開窗健康檢查若發現模型缺失會自動啟動
-    真實的 Hugging Face 下載（GgufDownloadWorker）——測試必須擋掉。
+    預設引擎是 embedded，模型缺失會走首次設定（歡迎頁）或自動下載
+    （GgufDownloadWorker）——測試必須擋掉，也讓場景測試不受
+    測試機是否真的下載過模型影響。
     """
-    from video_translate.core import model_store
+    from video_translate.core import asr, model_store
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
+    monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
 
 
 @pytest.fixture()
@@ -537,19 +539,24 @@ def test_worker_skips_removed_queued_job(qapp, monkeypatch, tmp_path) -> None:
 # ---- Phase 0：首次設定卡片（中文直通不下載）與佇列列/拖放區補強 ----
 
 
-def test_setup_card_skipped_for_chinese_source(
-    qapp, temp_settings, fake_keyring, monkeypatch
-) -> None:
-    """來源語言=中文時不顯示首次設定卡片（zh 直通不觸發下載，卡片會永遠卡在準備中）。"""
+def test_first_run_welcome_flow(qapp, temp_settings, fake_keyring, monkeypatch) -> None:
+    """首次旅程：中文直通不進歡迎頁；模型缺失時進歡迎頁，
+    同意後才開始下載（卡片），「稍後再說」回到空狀態。"""
     from video_translate.app import settings_dialog
     from video_translate.app.main_window import MainWindow
-    from video_translate.core import model_store
+    from video_translate.core import asr, model_store
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: False)
-    # 保險：就算健康結果在測試期間送達也不會真的下載
+    monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: False)
+    # 保險：就算真的觸發下載也不碰網路
     monkeypatch.setattr(
         model_store,
         "download_gguf",
+        lambda *a, **k: (_ for _ in ()).throw(model_store.DownloadCancelled()),
+    )
+    monkeypatch.setattr(
+        model_store,
+        "download_whisper",
         lambda *a, **k: (_ for _ in ()).throw(model_store.DownloadCancelled()),
     )
 
@@ -557,17 +564,48 @@ def test_setup_card_skipped_for_chinese_source(
     s.setValue("source_lang", "zh")
     s.sync()
 
+    # 中文直通：不進歡迎頁、不顯示下載卡片
     window = MainWindow()
-    assert window._setup_card.isHidden()  # 中文直通：不顯示下載卡片
+    window.show()
+    qapp.processEvents()
+    assert window._welcome_stage.isHidden()
+    assert window._setup_card.isHidden()
+    assert window._drop_zone.isVisible()
     window.close()
     qapp.processEvents()
 
-    # 對照組：語言=自動偵測且模型缺失 → 卡片在開窗時就顯示
+    # 語言=自動偵測且模型缺失 → 歡迎頁（不自動下載）
     s = settings_dialog.open_settings()
     s.setValue("source_lang", "auto")
     s.sync()
     window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert window._welcome_stage.isVisible()
+    assert not window._drop_zone.isVisible()
+    assert window._setup_card.isHidden()  # 未同意前不開始下載
+    assert "首次使用需下載" in window._welcome_stage._requirement_label.text()
+
+    # 同意 → 歡迎頁退場、下載卡片出現（可先排隊）
+    window._welcome_stage._start_button.click()
+    qapp.processEvents()
+    assert window._welcome_stage.isHidden()
+    assert window._drop_zone.isVisible()
     assert not window._setup_card.isHidden()
+    assert window._setup_two_steps  # 兩個模型都缺 → 步驟 1/2 敘事
+    window.close()
+    qapp.processEvents()
+
+    # 「稍後再說」→ 回到空狀態、不下載
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert window._welcome_stage.isVisible()
+    window._welcome_stage._later_button.click()
+    qapp.processEvents()
+    assert window._welcome_stage.isHidden()
+    assert window._drop_zone.isVisible()
+    assert window._setup_card.isHidden()
     window.close()
     qapp.processEvents()
 
