@@ -487,6 +487,8 @@ class BatchOptionsDialog(QDialog):
         root.setSpacing(10)
 
         form = QFormLayout()
+        # macOS 原生樣式的欄位預設縮到最小，明確宣告吃滿寬度
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self._lang_combo = QComboBox(self)
         for _, label in LANG_OPTIONS:
             self._lang_combo.addItem(label)

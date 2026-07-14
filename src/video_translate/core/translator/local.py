@@ -97,7 +97,7 @@ class LocalEngine(TranslationEngine):
                 continue
             return sanitize_translation(content, line)  # 空回應/離題以原文 fallback
         raise TranslationError(
-            f"本地引擎翻譯失敗（{self._settings.local_base_url}）：{last_error}"
+            f"自訂引擎翻譯失敗（{self._settings.local_base_url}）：{last_error}"
         ) from last_error
 
     def health_check(self) -> tuple[bool, str]:
@@ -105,8 +105,8 @@ class LocalEngine(TranslationEngine):
             resp = self._client.get("/models")
             resp.raise_for_status()
         except httpx.HTTPError:
-            return False, "無法連線到本地引擎，請確認 Ollama 已啟動並已 pull 模型"
+            return False, "無法連線到自訂 API 端點，請確認服務（如 Ollama）已啟動並已準備模型"
         model = self._settings.local_model
         if model in resp.text:  # 子字串比對即可
-            return True, f"本地引擎就緒（模型：{model}）"
-        return False, f"本地引擎已連線，但找不到模型 {model}，請先 pull"
+            return True, f"自訂引擎就緒（模型：{model}）"
+        return False, f"自訂引擎已連線，但找不到模型 {model}，請先準備模型（如 ollama pull）"

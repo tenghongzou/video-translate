@@ -47,10 +47,12 @@ OUTPUT_FORMAT_LABELS: dict[str, str] = {
 }
 
 # (內部值, 顯示文字)——預設 embedded 對一般使用者是唯一正解，
-# 引擎切換屬進階決策，收在設定而不佔主畫面（uiux-redesign-v2 Phase 2）
+# 引擎切換屬進階決策，收在設定而不佔主畫面（uiux-redesign-v2 Phase 2）。
+# "local" 的語意是「自訂 OpenAI 相容端點」（Ollama/LM Studio/vLLM…），
+# 內部值不改以相容既有設定
 ENGINE_OPTIONS: list[tuple[str, str]] = [
     ("embedded", "內置引擎（免安裝）"),
-    ("local", "本地 Hunyuan"),
+    ("local", "自訂（OpenAI 相容 API）"),
     ("claude", "Claude API"),
     ("claude-cli", "Claude CLI（免 API key）"),
 ]
@@ -157,12 +159,19 @@ class SettingsDialog(QDialog):
         label.setStyleSheet(f"color: {theme.secondary_text_color()};")
         return label
 
+    @staticmethod
+    def _configure_form(form: QFormLayout) -> None:
+        """macOS 原生樣式的表單欄位預設 FieldsStayAtSizeHint（縮到最小），
+        輸入框會被截斷——明確宣告欄位吃滿可用寬度。"""
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+
     def _build_general_tab(self) -> QWidget:
         page = QWidget(self)
         form = QFormLayout(page)
         form.setContentsMargins(20, 20, 20, 20)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(10)
+        self._configure_form(form)
 
         # 辨識精準度：人話標籤（值仍是 whisper 模型名，順序同 WHISPER_MODELS）
         self._whisper_combo = QComboBox(page)
@@ -209,7 +218,7 @@ class SettingsDialog(QDialog):
         layout.setSpacing(10)
 
         form = QFormLayout()
-        form.setHorizontalSpacing(12)
+        self._configure_form(form)
         self._engine_combo = QComboBox(page)
         for _, label in ENGINE_OPTIONS:
             self._engine_combo.addItem(label)
@@ -247,14 +256,14 @@ class SettingsDialog(QDialog):
         page = QWidget(self)
         form = QFormLayout(page)
         form.setContentsMargins(0, 6, 0, 0)
-        form.setHorizontalSpacing(12)
+        self._configure_form(form)
         self._local_url_edit = QLineEdit(page)
         self._local_url_edit.setPlaceholderText("http://localhost:11434/v1")
         form.addRow("Base URL：", self._local_url_edit)
         self._local_model_edit = QLineEdit(page)
         self._local_model_edit.setPlaceholderText("hf.co/mradermacher/Hunyuan-MT-7B-GGUF:Q4_K_M")
         form.addRow("模型名：", self._local_model_edit)
-        form.addRow("", self._hint("需要自行執行 Ollama 或 LM Studio。", page))
+        form.addRow("", self._hint("任何 OpenAI 相容端點都可以：Ollama、LM Studio、vLLM 等，需自行架設。", page))
         theme.ensure_keyboard_focus(self._local_url_edit, self._local_model_edit)
         return page
 
@@ -262,7 +271,7 @@ class SettingsDialog(QDialog):
         page = QWidget(self)
         form = QFormLayout(page)
         form.setContentsMargins(0, 6, 0, 0)
-        form.setHorizontalSpacing(12)
+        self._configure_form(form)
         self._claude_model_edit = QLineEdit(page)
         self._claude_model_edit.setPlaceholderText("claude-opus-4-8")
         form.addRow("模型名：", self._claude_model_edit)
@@ -277,7 +286,7 @@ class SettingsDialog(QDialog):
         page = QWidget(self)
         form = QFormLayout(page)
         form.setContentsMargins(0, 6, 0, 0)
-        form.setHorizontalSpacing(12)
+        self._configure_form(form)
         self._cli_model_combo = QComboBox(page)
         self._cli_model_combo.addItems(CLAUDE_CLI_MODELS)
         form.addRow("模型：", self._cli_model_combo)
