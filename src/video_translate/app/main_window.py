@@ -6,24 +6,48 @@ worker 事件一律以穩定 job_id 對應（見 job_model / worker 模組說明
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QModelIndex, Qt, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QProgressBar,
     QScrollArea,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, ComboBox, PushButton
+from qfluentwidgets import (
+    CheckBox,
+    ComboBox,
+    FluentIcon,
+    IndeterminateProgressBar,
+    InfoBar,
+    InfoBarPosition,
+    ProgressBar,
+    PushButton,
+    ToolTipFilter,
+    TransparentToolButton,
+    isDarkTheme,
+)
+
+# VoiceOver 播報事件：部分 PySide6 版本沒有，缺少時靜默略過
+try:
+    from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent
+except ImportError:  # pragma: no cover - 版本差異防護
+    QAccessible = None  # type: ignore[assignment]
+    QAccessibleAnnouncementEvent = None  # type: ignore[assignment]
 
 from video_translate.app import settings_dialog, theme
+from video_translate.core import model_store
 from video_translate.app.drop_zone import DropZone
 from video_translate.app.job_model import STATUS_LABELS, JobQueueModel
 from video_translate.app.settings_dialog import SettingsDialog
@@ -34,6 +58,20 @@ from video_translate.app.worker import (
     PipelineWorker,
 )
 from video_translate.core.types import Job
+
+WINDOW_TITLE = "影片自動字幕翻譯"
+
+# 引擎狀態色點顏色（淺色/深色主題各一套，思路同 theme.status_color）
+_DOT_COLORS_LIGHT: dict[str, str] = {
+    "ok": "#0F7B0F",
+    "checking": "#8A8A8A",
+    "error": "#C42B1C",
+}
+_DOT_COLORS_DARK: dict[str, str] = {
+    "ok": "#6CCB5F",
+    "checking": "#9E9E9E",
+    "error": "#FF99A4",
+}
 
 # (內部值, 顯示文字)
 ENGINE_OPTIONS: list[tuple[str, str]] = [
@@ -70,8 +108,11 @@ class JobRowWidget(QFrame):
         super().__init__(parent)
         self._model = model
         self._row = row
+        self._full_name = ""  # 完整檔名（顯示時可能被中段截斷）
+        self._qss_status: str | None = None  # 目前卡片 QSS 對應的狀態，避免重複 setStyleSheet
         self.setObjectName("jobRow")
-        self.setStyleSheet(theme.JOB_ROW_QSS)
+        # 卡片容器可收焦點：按鈕全隱藏時焦點有落點，VoiceOver 也能以卡片為單位落點
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -103,11 +144,12 @@ class JobRowWidget(QFrame):
 
         self._progress_bar = QProgressBar(self)
         self._progress_bar.setRange(0, 100)
-        self._progress_bar.setTextVisible(True)
+        # macOS 原生樣式本來就不渲染內嵌文字；百分比改併入右上狀態標籤
+        self._progress_bar.setTextVisible(False)
         layout.addWidget(self._progress_bar)
 
         self._stage_label = QLabel(self)
-        self._stage_label.setStyleSheet("color: palette(mid);")
+        self._stage_label.setWordWrap(True)  # 錯誤訊息可能很長，允許換行
         layout.addWidget(self._stage_label)
 
         self.refresh()
@@ -121,20 +163,73 @@ class JobRowWidget(QFrame):
 
     def refresh(self) -> None:
         item = self._model.item(self._row)
-        self._name_label.setText(item.job.video_path.name)
-        color = theme.STATUS_COLORS.get(item.status, "#8a8a8a")
-        self._status_label.setText(STATUS_LABELS.get(item.status, item.status))
-        self._status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        name = item.job.video_path.name
+        self._full_name = name
+        self._name_label.setToolTip(name)  # 顯示可能被截斷，tooltip 永遠是完整檔名
+        self._update_name_elide()
+
+        # 卡片 QSS 依狀態（error/done 自帶左側色條與微染背景）；狀態沒變就不重套
+        if item.status != self._qss_status:
+            self.setStyleSheet(theme.job_row_qss(item.status))
+            self._qss_status = item.status
+
+        status_text = STATUS_LABELS.get(item.status, item.status)
+        if item.status == "running":
+            # 進度百分比併入狀態標籤（macOS 進度條不渲染內嵌文字）
+            status_text = f"{status_text} {item.percent}%"
+        self._status_label.setText(status_text)
+        self._status_label.setStyleSheet(
+            f"color: {theme.status_color(item.status)}; font-weight: bold;"
+        )
+
         self._progress_bar.setValue(item.percent)
+        # 非 running 不掛 0%/100% 空條（等待、錯誤、完成卡片都不需要）
+        self._progress_bar.setVisible(item.status == "running")
+
         text = item.stage_text
         if item.detail and item.status == "running":
             text = f"{text}　{item.detail}"
         self._stage_label.setText(text)
-        # 依狀態切換操作按鈕
-        self._remove_button.setVisible(item.status == "queued")
-        self._cancel_button.setVisible(item.status == "running")
-        self._retry_button.setVisible(item.status in ("error", "cancelled"))
-        self._reveal_button.setVisible(item.status == "done" and item.output_path is not None)
+        self._stage_label.setStyleSheet(f"color: {theme.detail_text_color(item.status)};")
+
+        # VoiceOver 命名（隨狀態同步更新）
+        self.setAccessibleName(f"{name}，{status_text}")
+        self._progress_bar.setAccessibleName(f"{name} 進度")
+        self._remove_button.setAccessibleName(f"移除 {name}")
+        self._cancel_button.setAccessibleName(f"取消 {name}")
+        self._retry_button.setAccessibleName(f"重試 {name}")
+        self._reveal_button.setAccessibleName(f"在資料夾顯示 {name}")
+
+        # 依狀態切換操作按鈕（含焦點保護）
+        visibility = [
+            (self._remove_button, item.status == "queued"),
+            (self._cancel_button, item.status == "running"),
+            (self._retry_button, item.status in ("error", "cancelled")),
+            (self._reveal_button, item.status == "done" and item.output_path is not None),
+        ]
+        # 先顯示會出現的按鈕，焦點才有地方可去
+        for button, visible in visibility:
+            if visible:
+                button.setVisible(True)
+        # 即將隱藏的按鈕若持有焦點，轉給同列第一顆可見按鈕；都沒有則轉給卡片容器
+        if any(not visible and button.hasFocus() for button, visible in visibility):
+            target = next((button for button, visible in visibility if visible), None)
+            (target if target is not None else self).setFocus()
+        for button, visible in visibility:
+            if not visible:
+                button.setVisible(False)
+
+    def _update_name_elide(self) -> None:
+        """名稱標籤超長時中段截斷（…）；resizeEvent 時重算。"""
+        metrics = self._name_label.fontMetrics()
+        width = max(self._name_label.width(), 0)
+        self._name_label.setText(
+            metrics.elidedText(self._full_name, Qt.TextElideMode.ElideMiddle, width)
+        )
+
+    def resizeEvent(self, event) -> None:  # noqa: ANN001
+        super().resizeEvent(event)
+        self._update_name_elide()
 
     def _reveal_in_folder(self) -> None:
         item = self._model.item(self._row)
@@ -197,11 +292,89 @@ class JobListPanel(QScrollArea):
                 self._rows[row].refresh()
 
 
+class SetupCard(QFrame):
+    """首次設定卡片：內置翻譯模型（GGUF）的下載進度與失敗重試。
+
+    資料來源重用 GgufDownloadWorker 的 progress/done signal——由 MainWindow
+    把進度文字餵給 show_progress()，失敗時呼叫 show_failure()。
+    進度文字抓得到「NN%」就用一般進度條，抓不到（準備中等）切 indeterminate。
+    """
+
+    retryRequested = Signal()
+
+    _PERCENT_RE = re.compile(r"(\d+)%")
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("setupCard")
+        self.setStyleSheet(
+            "QFrame#setupCard { background: palette(base);"
+            " border: 1px solid palette(midlight); border-radius: 8px; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        title = QLabel("首次設定：下載翻譯模型", self)
+        title.setStyleSheet("font-weight: bold; border: none; background: transparent;")
+        layout.addWidget(title)
+
+        desc = QLabel("約 4.3 GB——下載期間可以先把影片拖進來排隊", self)
+        desc.setWordWrap(True)
+        desc.setStyleSheet("border: none; background: transparent;")
+        layout.addWidget(desc)
+
+        self._progress = ProgressBar(self)
+        self._progress.setRange(0, 100)
+        self._progress.setAccessibleName("模型下載進度")
+        layout.addWidget(self._progress)
+        self._busy = IndeterminateProgressBar(self, start=False)
+        self._busy.hide()
+        layout.addWidget(self._busy)
+
+        bottom = QHBoxLayout()
+        self._status_label = QLabel("準備下載…", self)
+        self._status_label.setWordWrap(True)
+        self._status_label.setStyleSheet("border: none; background: transparent;")
+        bottom.addWidget(self._status_label, 1)
+        self._retry_button = PushButton("重試", self)
+        self._retry_button.setAccessibleName("重試下載模型")
+        self._retry_button.clicked.connect(lambda: self.retryRequested.emit())
+        self._retry_button.hide()
+        bottom.addWidget(self._retry_button, 0)
+        layout.addLayout(bottom)
+
+    def show_progress(self, text: str) -> None:
+        """顯示一次下載進度；文字抓不到百分比時用 indeterminate 進度條。"""
+        self._retry_button.hide()
+        self._status_label.setText(text)
+        match = self._PERCENT_RE.search(text)
+        if match:
+            self._busy.stop()
+            self._busy.hide()
+            self._progress.show()
+            self._progress.setValue(min(int(match.group(1)), 100))
+        else:
+            self._progress.hide()
+            self._busy.show()
+            self._busy.start()
+
+    def show_failure(self, message: str) -> None:
+        """下載失敗：停掉進度動畫、顯示錯誤與「重試」按鈕。"""
+        self._busy.stop()
+        self._busy.hide()
+        self._progress.show()
+        self._status_label.setText(message)
+        self._retry_button.show()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("影片自動字幕翻譯")
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(760, 640)
+        self.setMinimumSize(720, 480)
 
         self._settings_store = settings_dialog.open_settings()
         self._engine_settings = settings_dialog.load_engine_settings()
@@ -211,6 +384,9 @@ class MainWindow(QMainWindow):
         self._pull_attempted: set[tuple[str, str]] = set()  # (base_url, model) 每會話只自動 pull 一次
         self._gguf_worker: GgufDownloadWorker | None = None
         self._gguf_attempted: set[tuple[str, str]] = set()  # (repo, filename) 每會話只自動下載一次
+        self._health_infobar: InfoBar | None = None  # 引擎未就緒的常駐 InfoBar
+        self._last_health_ok: bool | None = None  # 上次健康結果；同一狀態不重複彈 InfoBar
+        self._title_state: tuple[int, int, int] | None = None  # 標題節流：(第幾件, 總數, 百分比)
 
         # ---- 資料模型與 worker ----
         self._model = JobQueueModel(self)
@@ -225,6 +401,7 @@ class MainWindow(QMainWindow):
         # ---- 版面 ----
         central = QWidget(self)
         root = QVBoxLayout(central)
+        self._root_layout = root
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
@@ -232,21 +409,77 @@ class MainWindow(QMainWindow):
         self._drop_zone.filesDropped.connect(self._on_files_dropped)
         root.addWidget(self._drop_zone, 0)
 
+        # 首次設定卡片：插在 DropZone 與佇列之間，只在內置模型缺失時顯示
+        self._setup_card = SetupCard(central)
+        self._setup_card.retryRequested.connect(self._retry_gguf_download)
+        self._setup_card.hide()
+        root.addWidget(self._setup_card, 0)
+
         self._job_list = JobListPanel(self._model, central)
         self._job_list.removeRequested.connect(self._on_remove_requested)
         self._job_list.cancelRequested.connect(self._on_cancel_requested)
         self._job_list.retryRequested.connect(self._on_retry_requested)
         root.addWidget(self._job_list, 1)
 
+        # 工具列頂部 1px 分隔線
+        separator = QFrame(central)
+        separator.setFrameShape(QFrame.Shape.HLine)
+        separator.setFixedHeight(1)
+        separator.setStyleSheet("background: palette(midlight); border: none;")
+        root.addWidget(separator, 0)
+
         root.addLayout(self._build_toolbar(central))
         self.setCentralWidget(central)
+
+        # ---- 選單列與快捷鍵 ----
+        self._build_menus()
+
+        # ---- 系統通知（tray 只用來發通知，不掛常駐選單）----
+        self._tray = QSystemTrayIcon(self)
+        self._tray.setIcon(FluentIcon.VIDEO.icon())
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray.show()
 
         # ---- 狀態列 ----
         self._health_label = QLabel("", self)
         self.statusBar().addWidget(self._health_label)
 
+        # 佇列變動 → 空狀態／清除鈕／視窗標題同步更新
+        self._model.rowsInserted.connect(self._on_model_rows_changed)
+        self._model.rowsRemoved.connect(self._on_model_rows_changed)
+        self._model.dataChanged.connect(self._on_model_data_changed)
+
         self._load_settings()
+        self._update_empty_state()
+        self._update_clear_button()
+        # 首次設定：引擎是內置且模型還沒下載 → 顯示卡片（下載由健康檢查觸發）
+        if self._current_engine() == "embedded" and not model_store.has_gguf(
+            self._engine_settings.embedded_filename
+        ):
+            self._setup_card.show()
         self._start_health_check()
+
+    # ---- 選單列 ----
+
+    def _build_menus(self) -> None:
+        """檔案選單：「開啟影片…」（⌘O）與「設定…」（⌘,）。
+
+        macOS 上選單列是全域的；「設定…」標記 PreferencesRole，
+        會自動落到應用程式選單的標準位置。
+        """
+        file_menu = self.menuBar().addMenu("檔案")
+
+        self._open_action = QAction("開啟影片…", self)
+        self._open_action.setShortcut(QKeySequence.StandardKey.Open)
+        # 走 lambda 晚綁定：測試可 monkeypatch drop zone 的開檔方法
+        self._open_action.triggered.connect(lambda: self._drop_zone._open_file_dialog())
+        file_menu.addAction(self._open_action)
+
+        self._settings_action = QAction("設定…", self)
+        self._settings_action.setShortcut(QKeySequence("Ctrl+,"))  # macOS 自動映射 ⌘,
+        self._settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
+        self._settings_action.triggered.connect(lambda: self._open_settings_dialog())
+        file_menu.addAction(self._settings_action)
 
     # ---- 工具列 ----
 
@@ -254,38 +487,69 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(8)
 
-        bar.addWidget(QLabel("引擎：", parent))
         self._engine_combo = ComboBox(parent)
         for _, label in ENGINE_OPTIONS:
             self._engine_combo.addItem(label)
         self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        self._engine_combo.setToolTip("翻譯引擎")
+        self._engine_combo.setAccessibleName("翻譯引擎")
+        self._engine_combo.installEventFilter(ToolTipFilter(self._engine_combo))
         bar.addWidget(self._engine_combo)
 
-        bar.addWidget(QLabel("來源語言：", parent))
+        # 引擎狀態色點（tooltip = 完整健康訊息）
+        self._engine_dot = QLabel("●", parent)
+        self._engine_dot.setFixedWidth(14)
+        self._engine_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._engine_dot.installEventFilter(ToolTipFilter(self._engine_dot))
+        self._set_engine_dot("checking", "檢查引擎狀態…")
+        bar.addWidget(self._engine_dot)
+
         self._lang_combo = ComboBox(parent)
         for _, label in LANG_OPTIONS:
             self._lang_combo.addItem(label)
         self._lang_combo.currentIndexChanged.connect(self._save_settings)
+        self._lang_combo.setToolTip("影片的來源語言")
+        self._lang_combo.setAccessibleName("影片的來源語言")
+        self._lang_combo.installEventFilter(ToolTipFilter(self._lang_combo))
         bar.addWidget(self._lang_combo)
 
         self._bilingual_check = CheckBox("雙語字幕", parent)
+        self._bilingual_check.setToolTip("字幕同時顯示繁中譯文與原文兩行")
         self._bilingual_check.stateChanged.connect(self._save_settings)
         bar.addWidget(self._bilingual_check)
 
         self._burn_check = CheckBox("燒錄影片", parent)
+        self._burn_check.setToolTip("額外輸出一支字幕內嵌的影片檔（較耗時，需要系統 ffmpeg）")
         self._burn_check.stateChanged.connect(self._save_settings)
         bar.addWidget(self._burn_check)
 
         bar.addStretch(1)
 
+        # 平時隱藏，佇列有 done 列才顯示（見 _update_clear_button）
         self._clear_button = PushButton("清除已完成", parent)
         self._clear_button.clicked.connect(self._model.clear_finished)
+        self._clear_button.hide()
         bar.addWidget(self._clear_button)
 
-        self._settings_button = PushButton("設定", parent)
+        self._settings_button = TransparentToolButton(FluentIcon.SETTING, parent)
+        self._settings_button.setToolTip("設定（⌘,）")
+        self._settings_button.setAccessibleName("設定")
+        self._settings_button.installEventFilter(ToolTipFilter(self._settings_button))
         self._settings_button.clicked.connect(self._open_settings_dialog)
         bar.addWidget(self._settings_button)
         return bar
+
+    # ---- 引擎狀態色點 ----
+
+    def _set_engine_dot(self, state: str, tooltip: str) -> None:
+        """更新引擎狀態色點：ok/checking/error，tooltip 放完整健康訊息。"""
+        palette = _DOT_COLORS_DARK if isDarkTheme() else _DOT_COLORS_LIGHT
+        color = palette.get(state, palette["checking"])
+        self._engine_dot.setStyleSheet(
+            f"color: {color}; font-size: 10px; background: transparent;"
+        )
+        self._engine_dot.setToolTip(tooltip)
+        self._engine_dot.setAccessibleName(f"引擎狀態：{tooltip}")
 
     # ---- 目前 UI 選項 ----
 
@@ -334,6 +598,58 @@ class MainWindow(QMainWindow):
             self._engine_settings = settings_dialog.load_engine_settings()
             self._start_health_check()
 
+    # ---- 佇列變動 → UI 同步 ----
+
+    def _on_model_rows_changed(self, *_args) -> None:  # noqa: ANN002
+        self._update_empty_state()
+        self._update_clear_button()
+        self._update_window_title()
+
+    def _on_model_data_changed(self, *_args) -> None:  # noqa: ANN002
+        self._update_clear_button()
+        self._update_window_title()
+
+    def _update_empty_state(self) -> None:
+        """空佇列時 DropZone 撐滿視窗；有列時縮回固定高、讓佇列吃剩餘空間。"""
+        if self._model.rowCount() == 0:
+            self._job_list.hide()
+            self._drop_zone.setMinimumHeight(160)
+            self._drop_zone.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX
+            self._root_layout.setStretchFactor(self._drop_zone, 1)
+            self._root_layout.setStretchFactor(self._job_list, 0)
+        else:
+            self._drop_zone.setMinimumHeight(120)
+            self._drop_zone.setMaximumHeight(140)
+            self._root_layout.setStretchFactor(self._drop_zone, 0)
+            self._root_layout.setStretchFactor(self._job_list, 1)
+            self._job_list.show()
+
+    def _update_clear_button(self) -> None:
+        """「清除已完成」只在佇列有 done 列時顯示。"""
+        has_done = any(
+            self._model.item(row).status == "done" for row in range(self._model.rowCount())
+        )
+        self._clear_button.setVisible(has_done)
+
+    def _update_window_title(self) -> None:
+        """視窗標題帶總進度：處理中 k/n（目前工作 percent%）；全部結束還原。"""
+        items = [self._model.item(row) for row in range(self._model.rowCount())]
+        active = [it for it in items if it.status in ("running", "queued")]
+        if not active:
+            if self._title_state is not None:
+                self._title_state = None
+                self.setWindowTitle(WINDOW_TITLE)
+            return
+        total = len(items)
+        current = total - len(active) + 1  # 完成數 + 1 ＝ 正在處理第幾件
+        running = next((it for it in items if it.status == "running"), None)
+        percent = running.percent if running is not None else 0
+        state = (current, total, percent)
+        if state == self._title_state:
+            return  # 節流：數字沒變不重設標題
+        self._title_state = state
+        self.setWindowTitle(f"{WINDOW_TITLE} — 處理中 {current}/{total}（{percent}%）")
+
     # ---- 拖入檔案 → 建 Job ----
 
     def _on_files_dropped(self, paths: list[Path]) -> None:
@@ -362,9 +678,9 @@ class MainWindow(QMainWindow):
     # ---- 佇列列操作 ----
 
     def _on_remove_requested(self, job_id: int) -> None:
-        """移除排隊中的工作：worker 端標記略過，UI 立即標為已取消。"""
+        """移除排隊中的工作：worker 端標記略過，UI 直接移除該列。"""
         self._worker.remove_queued(job_id)
-        self._model.set_status(job_id, "cancelled")
+        self._model.remove_job(job_id)
 
     def _on_cancel_requested(self, job_id: int) -> None:
         item = self._model.item_by_id(job_id)
@@ -380,6 +696,27 @@ class MainWindow(QMainWindow):
         if new_id is not None:
             self._worker.enqueue(new_id, item.job, settings_dialog.load_engine_settings())
 
+    # ---- 系統通知與播報 ----
+
+    def _notify(self, title: str, message: str, icon: QSystemTrayIcon.MessageIcon) -> None:
+        """視窗非作用中才發系統通知並要求注意（Dock 跳動）；人在看著就不吵。"""
+        app = QApplication.instance()
+        watching = (
+            app is not None
+            and app.applicationState() == Qt.ApplicationState.ApplicationActive
+            and self.isActiveWindow()
+        )
+        if watching:
+            return
+        self._tray.showMessage(title, message, icon)
+        QApplication.alert(self)
+
+    def _announce(self, text: str) -> None:
+        """VoiceOver 播報（PySide6 版本沒有播報事件時靜默略過）。"""
+        if QAccessibleAnnouncementEvent is None or QAccessible is None:
+            return
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self, text))
+
     # ---- worker signal handlers（皆以 job_id 對應）----
 
     def _on_job_started(self, job_id: int) -> None:
@@ -389,10 +726,22 @@ class MainWindow(QMainWindow):
         self._model.update_progress(job_id, stage, done, total, detail)
 
     def _on_job_finished(self, job_id: int, output_path: str) -> None:
+        item = self._model.item_by_id(job_id)
         self._model.set_status(job_id, "done", output_path=Path(output_path))
+        if item is not None:
+            name = item.job.video_path.name
+            self._notify(
+                "字幕完成", f"{name} 的字幕已輸出", QSystemTrayIcon.MessageIcon.Information
+            )
+            self._announce(f"{name} 字幕完成")
 
     def _on_job_failed(self, job_id: int, message: str) -> None:
+        item = self._model.item_by_id(job_id)
         self._model.set_status(job_id, "error", error_message=message)
+        if item is not None:
+            name = item.job.video_path.name
+            self._notify("處理失敗", f"{name}：{message}", QSystemTrayIcon.MessageIcon.Critical)
+            self._announce(f"{name} 處理失敗：{message}")
 
     def _on_job_cancelled(self, job_id: int) -> None:
         self._model.set_status(job_id, "cancelled")
@@ -409,6 +758,7 @@ class MainWindow(QMainWindow):
         engine_name = self._current_engine()
         label = ENGINE_OPTIONS[self._engine_combo.currentIndex()][1]
         self._health_label.setText(f"⏳ 檢查引擎「{label}」狀態…")
+        self._set_engine_dot("checking", f"檢查引擎「{label}」狀態…")
 
         checker = HealthCheckWorker(engine_name, self._engine_settings, self)
         checker.result.connect(lambda ok, msg, t=token, name=label: self._on_health_result(t, name, ok, msg))
@@ -420,13 +770,57 @@ class MainWindow(QMainWindow):
         if token != self._health_token:
             return  # 過期結果（使用者已切換引擎）
         icon = "✅" if ok else "⚠️"
+        # 狀態列保留當次要資訊；主要視覺是引擎旁的色點與（異常時的）InfoBar
         self._health_label.setText(f"{icon} {engine_label}：{message}")
+        self._set_engine_dot("ok" if ok else "error", f"{engine_label}：{message}")
+        self._update_health_infobar(ok, message)
         # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型
         if not ok and self._current_lang() != "zh":
             if self._current_engine() == "local":
                 self._maybe_auto_pull()
             elif self._current_engine() == "embedded":
                 self._maybe_download_gguf()
+
+    # ---- 引擎未就緒 InfoBar ----
+
+    def _update_health_infobar(self, ok: bool, message: str) -> None:
+        """異常時彈常駐 InfoBar，恢復時關掉；同一狀態不重複彈。"""
+        if ok == self._last_health_ok:
+            return
+        self._last_health_ok = ok
+        self._close_health_infobar()
+        if not ok:
+            self._show_health_infobar(message)
+
+    def _show_health_infobar(self, message: str, *, retry_download: bool = False) -> None:
+        """彈「翻譯引擎未就緒」常駐 InfoBar；retry_download 時附「重試下載」按鈕。"""
+        bar = InfoBar.warning(
+            title="翻譯引擎未就緒",
+            content=message,
+            isClosable=True,
+            duration=-1,  # 常駐，恢復或使用者手動才關
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+        if retry_download:
+            button = PushButton("重試下載", bar)
+            button.clicked.connect(self._retry_gguf_download)
+            bar.addWidget(button)
+        # 使用者手動關掉時清掉 reference，避免之後對已銷毀物件呼叫 close()
+        bar.closedSignal.connect(lambda b=bar: self._on_health_infobar_closed(b))
+        self._health_infobar = bar
+
+    def _on_health_infobar_closed(self, bar: InfoBar) -> None:
+        if self._health_infobar is bar:
+            self._health_infobar = None
+
+    def _close_health_infobar(self) -> None:
+        bar, self._health_infobar = self._health_infobar, None
+        if bar is not None:
+            try:
+                bar.close()
+            except RuntimeError:
+                pass  # 已被手動關閉銷毀
 
     # ---- Ollama 自動下載模型 ----
 
@@ -467,6 +861,12 @@ class MainWindow(QMainWindow):
         if self._gguf_worker is not None or key in self._gguf_attempted:
             return
         self._gguf_attempted.add(key)
+        # 模型真的缺才顯示首次設定卡片（健康檢查失敗可能另有原因）
+        if not model_store.has_gguf(self._engine_settings.embedded_filename):
+            self._setup_card.show_progress(
+                f"準備下載 {self._engine_settings.embedded_filename}…"
+            )
+            self._setup_card.show()
         worker = GgufDownloadWorker(self._engine_settings, self)
         worker.progress.connect(self._on_gguf_progress)
         worker.done.connect(self._on_gguf_done)
@@ -474,17 +874,37 @@ class MainWindow(QMainWindow):
         self._gguf_worker = worker
         worker.start()
 
+    def _retry_gguf_download(self) -> None:
+        """GGUF 下載失敗後的重試入口：清掉本會話的嘗試記錄後重下。"""
+        self._gguf_attempted.discard(
+            (self._engine_settings.embedded_repo, self._engine_settings.embedded_filename)
+        )
+        self._close_health_infobar()
+        self._last_health_ok = None  # 下次健康結果重新評估是否要彈
+        self._maybe_download_gguf()
+
     def _on_gguf_progress(self, text: str) -> None:
+        # 首次設定卡片吃同一份進度（從文字抓百分比）
+        self._setup_card.show_progress(text)
         # 下載中使用者可能切去別的引擎，別蓋掉那邊的健康訊息
         if self._current_engine() == "embedded":
             self._health_label.setText(text)
 
     def _on_gguf_done(self, downloaded: bool, message: str) -> None:
         if downloaded:
+            self._setup_card.hide()
             self._start_health_check()  # 重新檢查 → 顯示「內置引擎就緒」
-        elif message and self._current_engine() == "embedded":
-            self._health_label.setText(f"⚠️ {message}")
-        # downloaded=False 且 message 為空＝不適用（已有模型／取消），保留原訊息
+        elif message:
+            # 下載失敗：卡片顯示錯誤與「重試」；InfoBar 帶「重試下載」入口
+            self._setup_card.show_failure(message)
+            if self._current_engine() == "embedded":
+                self._health_label.setText(f"⚠️ {message}")
+                self._close_health_infobar()
+                self._last_health_ok = False
+                self._show_health_infobar(message, retry_download=True)
+        else:
+            # 不適用（已有模型／取消）：保留原訊息，卡片也不用留著
+            self._setup_card.hide()
 
     def _cleanup_gguf_worker(self, worker: GgufDownloadWorker) -> None:
         if self._gguf_worker is worker:
@@ -503,7 +923,29 @@ class MainWindow(QMainWindow):
 
     # ---- 關閉 ----
 
+    def _confirm_close(self) -> bool:
+        """有處理中/排隊中的工作時詢問是否結束；測試可 monkeypatch 此方法。"""
+        n = sum(
+            1
+            for row in range(self._model.rowCount())
+            if self._model.item(row).status in ("running", "queued")
+        )
+        if n == 0:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "確定結束？",
+            f"還有 {n} 個工作處理中或排隊中，結束會中止它們。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        if not self._confirm_close():
+            event.ignore()
+            return
+        self._tray.hide()
         # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
         self._health_token += 1

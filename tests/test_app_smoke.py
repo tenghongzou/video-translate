@@ -97,6 +97,9 @@ def test_settings_dialog_open_close(qapp, temp_settings, fake_keyring) -> None:
     dialog = SettingsDialog()
     dialog.show()
     qapp.processEvents()
+    # 儲存鈕是預設按鈕（Enter 直接儲存）；術語表欄位有 VoiceOver 名稱
+    assert dialog._save_button.isDefault()
+    assert dialog._glossary_edit.accessibleName() == "術語表路徑"
     dialog.close()
     qapp.processEvents()
 
@@ -200,22 +203,253 @@ def test_job_model_clear_finished_and_retry(qapp) -> None:
     model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
     model.set_status(ids[1], "error", error_message="boom")
 
+    # 「清除已完成」只清 done；error 留在佇列讓使用者看到原因並可重試
     removed = model.clear_finished()
-    assert sorted(removed) == sorted(ids[:2])
-    assert model.rowCount() == 1
-    assert model.item(0).job_id == ids[2]
+    assert removed == [ids[0]]
+    assert model.rowCount() == 2
+    assert model.item(0).job_id == ids[1]
 
     # 對已清除的 id 送事件必須是 no-op
     model.set_status(ids[0], "running")
-    assert model.rowCount() == 1
+    assert model.rowCount() == 2
 
     # 重試換發新 id，舊 id 失效
-    model.set_status(ids[2], "cancelled")
-    new_id = model.reset_for_retry(ids[2])
-    assert new_id is not None and new_id != ids[2]
+    new_id = model.reset_for_retry(ids[1])
+    assert new_id is not None and new_id != ids[1]
     assert model.item(0).status == "queued"
-    assert model.row_of(ids[2]) is None
+    assert model.row_of(ids[1]) is None
     assert model.row_of(new_id) == 0
+
+
+# ---- 佇列卡片：各狀態刷新 / 移除列 / 焦點保護冒煙 ----
+
+
+def test_main_window_job_rows_all_statuses(qapp, temp_settings, fake_keyring) -> None:
+    """加 job 後走過各狀態、移除列，processEvents 與關窗皆不崩。
+
+    直接操作 model（不 enqueue 到 worker），避免真的跑 pipeline。
+    """
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "abcde"])
+    qapp.processEvents()
+
+    window._model.set_status(ids[0], "running")
+    window._model.update_progress(ids[0], "transcribe", 30, 100, "")
+    window._model.set_status(ids[1], "done", output_path=Path("b.zh-TW.srt"))
+    window._model.set_status(ids[2], "error", error_message="很長的錯誤訊息 " * 30)
+    window._model.set_status(ids[3], "cancelled")
+    qapp.processEvents()
+
+    rows = window._job_list._rows
+    # 進度條只在 running 顯示；百分比併入狀態標籤
+    assert rows[0]._progress_bar.isVisible()
+    assert "%" in rows[0]._status_label.text()
+    assert not rows[1]._progress_bar.isVisible()
+    assert not rows[4]._progress_bar.isVisible()  # queued 不掛 0% 空條
+    # VoiceOver 命名
+    assert rows[0].accessibleName().startswith("a.mp4，處理中")
+    assert rows[0]._progress_bar.accessibleName() == "a.mp4 進度"
+    assert rows[4]._remove_button.accessibleName() == "移除 e.mp4"
+    # 完整檔名在 tooltip（顯示可能被截斷）
+    assert rows[2]._name_label.toolTip() == "c.mp4"
+
+    # 「移除」真正移除列：model 與 widget 同步
+    window._on_remove_requested(ids[4])
+    qapp.processEvents()
+    assert window._model.rowCount() == 4
+    assert len(window._job_list._rows) == 4
+
+    # 「清除已完成」只清 done：error/cancelled 留下
+    window._model.clear_finished()
+    qapp.processEvents()
+    assert [window._model.item(r).status for r in range(window._model.rowCount())] == [
+        "running",
+        "error",
+        "cancelled",
+    ]
+
+    # 佇列還有 running 列：patch 掉關窗確認，offscreen 測試不能卡在對話框
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
+def test_job_row_focus_moves_before_button_hidden(qapp, temp_settings, fake_keyring) -> None:
+    """按鈕隱藏前若持有焦點，焦點轉給同列仍可見的按鈕；都沒有則轉給卡片容器。"""
+    from video_translate.app.job_model import JobQueueModel
+    from video_translate.app.main_window import JobRowWidget
+
+    model = JobQueueModel()
+    (job_id,) = model.add_jobs([Job(video_path=Path("a.mp4"))])
+    row = JobRowWidget(model, 0)
+    row.show()
+    qapp.processEvents()
+
+    # queued → running：焦點在「移除」上，隱藏後應轉到「取消」
+    row._remove_button.setFocus()
+    qapp.processEvents()
+    if row._remove_button.hasFocus():  # offscreen 若拿不到焦點就只驗證不崩
+        model.set_status(job_id, "running")
+        row.refresh()
+        qapp.processEvents()
+        assert row._cancel_button.hasFocus()
+
+        # running → done（無輸出檔）：無任何可見按鈕，焦點轉給卡片容器
+        model.set_status(job_id, "done")
+        row.refresh()
+        qapp.processEvents()
+        assert row.hasFocus()
+    row.close()
+    qapp.processEvents()
+
+
+# ---- 關窗確認 ----
+
+
+def test_close_confirmation_blocks_and_allows(qapp, temp_settings, fake_keyring) -> None:
+    """有排隊/處理中工作時：_confirm_close 回 False → 不關窗；True → 關窗。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    window._model.add_jobs([Job(video_path=Path("a.mp4"))])  # queued
+    qapp.processEvents()
+
+    window._confirm_close = lambda: False
+    assert not window.close()  # event.ignore() → close() 回 False
+    assert window.isVisible()
+
+    window._confirm_close = lambda: True
+    assert window.close()
+    qapp.processEvents()
+
+
+def test_confirm_close_no_active_jobs_skips_dialog(qapp, temp_settings, fake_keyring) -> None:
+    """沒有 running/queued 工作時不彈問句（否則 offscreen 會卡住）。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    ids = window._model.add_jobs([Job(video_path=Path("a.mp4"))])
+    window._model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
+    qapp.processEvents()
+
+    assert window._confirm_close() is True  # 真方法：done 不算進行中，直接放行
+    window.close()
+    qapp.processEvents()
+
+
+# ---- 空狀態切換 / 清除鈕條件顯示 / 選單 / 標題進度 ----
+
+
+def test_empty_state_toggle(qapp, temp_settings, fake_keyring) -> None:
+    """空佇列：清單隱藏、DropZone 撐滿；有列：DropZone 縮回 140px 上限。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    assert not window._job_list.isVisible()
+    assert window._drop_zone.maximumHeight() > 140
+
+    ids = window._model.add_jobs([Job(video_path=Path("a.mp4"))])
+    qapp.processEvents()
+    assert window._job_list.isVisible()
+    assert window._drop_zone.maximumHeight() == 140
+
+    window._model.remove_job(ids[0])
+    qapp.processEvents()
+    assert not window._job_list.isVisible()
+    assert window._drop_zone.maximumHeight() > 140
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_clear_button_only_visible_with_done_rows(qapp, temp_settings, fake_keyring) -> None:
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert not window._clear_button.isVisible()
+
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "ab"])
+    qapp.processEvents()
+    assert not window._clear_button.isVisible()  # queued 不算已完成
+
+    window._model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
+    qapp.processEvents()
+    assert window._clear_button.isVisible()
+
+    window._model.clear_finished()
+    qapp.processEvents()
+    assert not window._clear_button.isVisible()
+
+    window._confirm_close = lambda: True  # 還剩一列 queued
+    window.close()
+    qapp.processEvents()
+
+
+def test_menu_actions_exist_and_trigger(qapp, temp_settings, fake_keyring) -> None:
+    """檔案選單的兩個 action 存在、快捷鍵正確、trigger 走到對應 handler。"""
+    from PySide6.QtGui import QKeySequence
+
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    assert window._open_action.shortcut() == QKeySequence(QKeySequence.StandardKey.Open)
+    assert window._settings_action.shortcut() == QKeySequence("Ctrl+,")
+
+    calls: list[str] = []
+    window._drop_zone._open_file_dialog = lambda: calls.append("open")
+    window._open_settings_dialog = lambda: calls.append("settings")
+    window._open_action.trigger()
+    window._settings_action.trigger()
+    assert calls == ["open", "settings"]
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_window_title_shows_overall_progress(qapp, temp_settings, fake_keyring) -> None:
+    from video_translate.app.main_window import WINDOW_TITLE, MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert window.windowTitle() == WINDOW_TITLE
+
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "ab"])
+    window._model.set_status(ids[0], "running")
+    window._model.update_progress(ids[0], "transcribe", 50, 100, "")
+    qapp.processEvents()
+    assert "處理中 1/2" in window.windowTitle()
+    assert "%" in window.windowTitle()
+
+    window._model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
+    qapp.processEvents()
+    assert "處理中 2/2" in window.windowTitle()  # 第二件排隊中
+
+    window._model.set_status(ids[1], "done", output_path=Path("b.zh-TW.srt"))
+    qapp.processEvents()
+    assert window.windowTitle() == WINDOW_TITLE  # 全部結束 → 還原
+
+    window.close()
+    qapp.processEvents()
 
 
 # ---- worker：略過已移除的 queued 工作 ----
