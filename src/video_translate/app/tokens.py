@@ -35,12 +35,15 @@ _LIGHT: dict[str, str] = {
     "border-hairline": "rgba(0, 0, 0, 0.10)",
     "text-primary": "#1D1D1F",
     "text-secondary": "#595959",  # 7.0:1（白底）
-    "accent": "#6E56CF",  # 5.4:1（白底）
-    "accent-hover": "#6348C2",
-    "accent-pressed": "#5A3EB8",
-    "accent-tint": "rgba(110, 86, 207, 0.10)",
-    # 狀態色：處理中直接用品牌色（縮成 紫/綠/紅/琥珀/灰 五色系統）
-    "status-running": "#6E56CF",
+    # 品牌色 Azure 天藍：使用者指定 #87CEEB 太淺無法在淺底當文字/填色
+    # （對白僅 1.7:1），淺色模式用同色相（197°）加深的 Azure
+    "accent": "#0C7095",  # 5.6:1（白底）
+    "accent-hover": "#0A6284",
+    "accent-pressed": "#085370",
+    "accent-tint": "rgba(12, 112, 149, 0.10)",
+    "accent-text": "#FFFFFF",  # 主色按鈕上的文字（5.6:1）
+    # 狀態色：處理中直接用品牌色（縮成 藍/綠/紅/琥珀/灰 五色系統）
+    "status-running": "#0C7095",
     "status-done": "#1E7B34",  # 5.3:1
     "status-error": "#C42B1C",  # 5.7:1
     "status-warning": "#916100",  # 4.9:1（cancelled 等警示）
@@ -56,11 +59,12 @@ _DARK: dict[str, str] = {
     "border-hairline": "rgba(255, 255, 255, 0.12)",
     "text-primary": "#F5F5F7",
     "text-secondary": "#9E9E9E",  # 5.3:1（surface 底）
-    "accent": "#9B8AFB",  # 5.1:1（surface 底）
-    "accent-hover": "#AC9DFF",
-    "accent-pressed": "#8F7BF0",
-    "accent-tint": "rgba(155, 138, 251, 0.14)",
-    "status-running": "#9B8AFB",
+    "accent": "#87CEEB",  # 品牌色 Azure 原色；8.2:1（surface 底）
+    "accent-hover": "#9FD8F0",
+    "accent-pressed": "#6FBFE0",
+    "accent-tint": "rgba(135, 206, 235, 0.14)",
+    "accent-text": "#1D1D1F",  # 淺 accent 上用深字（9.7:1）
+    "status-running": "#87CEEB",
     "status-done": "#63D471",  # 7.6:1
     "status-error": "#FF7369",  # 5.4:1
     "status-warning": "#E3B341",  # 7.4:1
@@ -109,7 +113,7 @@ QMainWindow, QDialog {{
 }}
 QPushButton#primaryButton {{
     background: {color("accent")};
-    color: white;
+    color: {color("accent-text")};
     border: none;
     border-radius: {RADIUS_CONTROL}px;
     padding: 5px 14px;
