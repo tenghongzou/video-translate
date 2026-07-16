@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6.QtCore import QByteArray
 from PySide6.QtGui import QIcon, QPixmap
 
@@ -78,8 +80,13 @@ _SVG_TEMPLATE = (
 )
 
 
+@lru_cache(maxsize=128)
 def pixmap(name: str, color: str, size: int, dpr: float = 2.0) -> QPixmap:
-    """以指定顏色與邏輯尺寸 render 圖示（2x DPR，Retina 銳利）。"""
+    """以指定顏色與邏輯尺寸 render 圖示（2x DPR，Retina 銳利）。
+
+    lru_cache：佇列列每次進度刷新都會重設按鈕圖示，SVG decode 不便宜；
+    (name, color, size, dpr) 組合有限（圖示 × 主題色），快取常駐無妨。
+    """
     svg = _SVG_TEMPLATE.format(px=int(size * dpr), color=color, body=_PATHS[name])
     pm = QPixmap()
     pm.loadFromData(QByteArray(svg.encode("utf-8")), "SVG")
@@ -87,5 +94,6 @@ def pixmap(name: str, color: str, size: int, dpr: float = 2.0) -> QPixmap:
     return pm
 
 
+@lru_cache(maxsize=128)
 def icon(name: str, color: str, size: int = 20) -> QIcon:
     return QIcon(pixmap(name, color, size))
