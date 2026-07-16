@@ -4,28 +4,23 @@ from __future__ import annotations
 
 from video_translate.app import tokens
 
-# 各狀態對應的顯示顏色——淺色主題（值同步自 tokens._LIGHT，這裡保留
-# 具名字典是為了測試與「未知狀態回灰」的語意映射）
+# 狀態 → token 名的語意映射；色值經 tokens.themed_color 取得，
+# 不掏 tokens 的私有字典。取色請用 status_color()（依目前主題挑色）
+_STATUS_TOKENS: dict[str, str] = {
+    "queued": "status-queued",
+    "running": "status-running",
+    "done": "status-done",
+    "error": "status-error",
+    "cancelled": "status-warning",
+}
+
 STATUS_COLORS_LIGHT: dict[str, str] = {
-    "queued": tokens._LIGHT["status-queued"],
-    "running": tokens._LIGHT["status-running"],
-    "done": tokens._LIGHT["status-done"],
-    "error": tokens._LIGHT["status-error"],
-    "cancelled": tokens._LIGHT["status-warning"],
+    status: tokens.themed_color(token, dark=False) for status, token in _STATUS_TOKENS.items()
 }
 
-# 各狀態對應的顯示顏色——深色主題
 STATUS_COLORS_DARK: dict[str, str] = {
-    "queued": tokens._DARK["status-queued"],
-    "running": tokens._DARK["status-running"],
-    "done": tokens._DARK["status-done"],
-    "error": tokens._DARK["status-error"],
-    "cancelled": tokens._DARK["status-warning"],
+    status: tokens.themed_color(token, dark=True) for status, token in _STATUS_TOKENS.items()
 }
-
-# 向後相容：既有程式仍讀 theme.STATUS_COLORS（＝淺色那套）。
-# 新程式請改用 status_color()，會依目前主題自動挑色。
-STATUS_COLORS: dict[str, str] = STATUS_COLORS_LIGHT
 
 
 def status_color(status: str) -> str:

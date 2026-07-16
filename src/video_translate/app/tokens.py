@@ -87,6 +87,12 @@ def color(name: str) -> str:
     return (_DARK if is_dark() else _LIGHT)[name]
 
 
+def themed_color(name: str, dark: bool) -> str:
+    """指定深/淺主題取 token 色值——語意層（theme.py）建立
+    兩套具名映射時用，不必掏 _LIGHT/_DARK 私有字典。"""
+    return (_DARK if dark else _LIGHT)[name]
+
+
 def subscribe_color_scheme(callback) -> None:  # noqa: ANN001
     """系統深淺色切換時回呼。
 

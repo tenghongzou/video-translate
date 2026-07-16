@@ -23,9 +23,10 @@ def dark_theme(monkeypatch):
     monkeypatch.setattr(tokens, "is_dark", lambda: True)
 
 
-def test_status_colors_backward_compat() -> None:
-    """舊介面 STATUS_COLORS 必須存在且等於淺色那套（main_window 仍在用）。"""
-    assert theme.STATUS_COLORS is theme.STATUS_COLORS_LIGHT
+def test_status_color_maps_complete() -> None:
+    """深淺兩套狀態色鍵集一致且涵蓋全部狀態。
+    （舊別名 STATUS_COLORS 已移除——深色模式下讀它必然拿到錯色）"""
+    assert not hasattr(theme, "STATUS_COLORS")
     assert set(theme.STATUS_COLORS_LIGHT) == set(theme.STATUS_COLORS_DARK)
     assert set(theme.STATUS_COLORS_LIGHT) == {"queued", "running", "done", "error", "cancelled"}
 
