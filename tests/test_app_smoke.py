@@ -372,7 +372,7 @@ def test_main_window_job_rows_all_statuses(qapp, temp_settings, fake_keyring) ->
 def test_job_row_focus_moves_before_button_hidden(qapp, temp_settings, fake_keyring) -> None:
     """按鈕隱藏前若持有焦點，焦點轉給同列仍可見的按鈕；都沒有則轉給卡片容器。"""
     from video_translate.app.job_model import JobQueueModel
-    from video_translate.app.main_window import JobRowWidget
+    from video_translate.app.queue_widgets import JobRowWidget
 
     model = JobQueueModel()
     (job_id,) = model.add_jobs([Job(video_path=Path("a.mp4"))])
