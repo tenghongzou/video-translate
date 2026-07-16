@@ -12,8 +12,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QSystemTrayIcon, QWidget
+
+if TYPE_CHECKING:
+    from video_translate.app.main_window import MainWindow
 
 from video_translate.app import widgets
 from video_translate.app.qt_utils import disconnect_all
@@ -30,7 +35,7 @@ from video_translate.core import asr, model_store
 class ModelSetupController(QObject):
     """健康檢查 ＋ 首次設定 ＋ 模型下載的狀態與 worker 生命週期。"""
 
-    def __init__(self, window) -> None:  # noqa: ANN001 - QMainWindow（避免循環 import 不標型別）
+    def __init__(self, window: MainWindow) -> None:
         super().__init__(window)
         self._window = window
         self.health_workers: list[HealthCheckWorker] = []
