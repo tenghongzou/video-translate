@@ -9,8 +9,6 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-import dataclasses
-
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
@@ -42,8 +40,8 @@ import shutil
 
 from video_translate.app import icons, queue_store, scenes, settings_dialog, theme, tokens, widgets
 from video_translate.core import asr, model_store
+from video_translate.app.batch_bar import BatchBarController
 from video_translate.app.constants import LANG_OPTIONS, WINDOW_TITLE
-from video_translate.app.dialogs import BatchOptionsDialog
 from video_translate.app.drop_zone import DropZone, _extract_video_paths
 from video_translate.app.job_model import JobQueueModel
 from video_translate.app.queue_widgets import JobListPanel
@@ -89,8 +87,6 @@ class MainWindow(QMainWindow):
         self._whisper_attempted: set[str] = set()  # 每會話只自動下載一次
         self._closing = False  # 關窗收尾中：擋掉重入的 closeEvent
         self._health_infobar: widgets.InlineBanner | None = None  # 引擎未就緒的常駐橫幅
-        self._batch_bar: widgets.InlineBanner | None = None  # 本批選項確認條
-        self._last_batch_ids: list[int] = []  # 最近一次拖入的 job_id（本批選項對象）
         self._last_health_ok: bool | None = None  # 上次健康結果；同一狀態不重複彈 InfoBar
         self._last_health_message = ""  # 最近一次健康訊息（稍後再說時餵給 banner）
         # 首次設定同意狀態：模型下載必須經使用者明確同意才開始
@@ -118,6 +114,8 @@ class MainWindow(QMainWindow):
         self._root_layout = root
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
+        # 本批選項確認條的完整生命週期（見 batch_bar 模組）
+        self._batch = BatchBarController(self, self._model, self._worker, root)
 
         # Header：任務選項＋引擎狀態＋設定（警示 banner 動態插在最上方）
         root.addLayout(self._build_header(central))
@@ -598,8 +596,7 @@ class MainWindow(QMainWindow):
         for job_id, job in zip(job_ids, jobs):
             self._worker.enqueue(job_id, job, self._engine_settings)
         # 本批選項確認條：把「這批用了什麼設定」攤在眼前，還能後悔
-        self._last_batch_ids = job_ids
-        self._show_batch_bar()
+        self._batch.show_for(job_ids)
 
     # ---- 佇列持久化：關窗暫停、開窗續跑 ----
 
@@ -629,93 +626,15 @@ class MainWindow(QMainWindow):
             self._root_layout.removeWidget(bar)
             bar.deleteLater()
 
-    # ---- 本批選項確認條 ----
+    # ---- 本批選項確認條（邏輯在 batch_bar.BatchBarController）----
 
-    def _batch_summary_text(self) -> str:
-        items = [self._model.item_by_id(i) for i in self._last_batch_ids]
-        items = [it for it in items if it is not None]
-        if not items:
-            return ""
-        job = items[0].job
-        parts = [dict(LANG_OPTIONS).get(job.source_lang, job.source_lang)]
-        if job.bilingual:
-            parts.append("雙語")
-        if job.burn_in:
-            parts.append("燒錄")
-        return f"已加入 {len(items)} 支影片：{' · '.join(parts)}"
-
-    def _show_batch_bar(self) -> None:
-        self._close_batch_bar()
-        bar = widgets.InlineBanner(self._batch_summary_text(), self.centralWidget(), tone="info")
-        bar.add_action("更改本批選項…", self._change_batch_options)
-        bar.closed.connect(self._on_batch_bar_closed)
-        # 插在 header 分隔線之後（index 0=header、1=分隔線）
-        self._root_layout.insertWidget(2, bar)
-        self._batch_bar = bar
-        # 十餘秒後自動收起（timer 掛在 bar 上，bar 銷毀即失效）
-        timer = QTimer(bar)
-        timer.setSingleShot(True)
-        timer.timeout.connect(lambda b=bar: self._close_batch_bar_if(b))
-        timer.start(12000)
-
-    def _on_batch_bar_closed(self) -> None:
-        bar = self.sender()
-        if self._batch_bar is bar:
-            self._batch_bar = None
-        if isinstance(bar, QWidget):
-            self._root_layout.removeWidget(bar)
-            bar.deleteLater()
-
-    def _close_batch_bar_if(self, bar: widgets.InlineBanner) -> None:
-        if self._batch_bar is bar:
-            self._close_batch_bar()
-
-    def _close_batch_bar(self) -> None:
-        bar, self._batch_bar = self._batch_bar, None
-        if bar is not None:
-            self._root_layout.removeWidget(bar)
-            bar.deleteLater()
+    @property
+    def _batch_bar(self) -> widgets.InlineBanner | None:
+        """測試觸點：暴露目前的確認條 widget。"""
+        return self._batch.bar
 
     def _change_batch_options(self) -> None:
-        """重排這批仍在等待中的影片：以新選項移除→重建（重用既有安全原語）。"""
-        items = [
-            it
-            for i in self._last_batch_ids
-            if (it := self._model.item_by_id(i)) is not None and it.status == "queued"
-        ]
-        if not items:
-            return  # 全部已開始或結束，來不及改
-        dialog = BatchOptionsDialog(items[0].job, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        # 對話框是 modal、可能開著很久，期間 worker 持續 dequeue——
-        # 用開啟前的快照會把「已開始跑」的工作移除又重排（隱形續跑＋
-        # 重複處理）。套用前依「最新」狀態重新過濾一次
-        items = [
-            it
-            for it in items
-            if (fresh := self._model.item_by_id(it.job_id)) is not None
-            and fresh.status == "queued"
-        ]
-        if not items:
-            return  # 對話框開著期間全部已開始或結束，來不及改
-        lang, bilingual, burn = dialog.values()
-        engine_settings = settings_dialog.load_engine_settings()
-        new_jobs = []
-        for it in items:
-            self._worker.request_cancel(it.job_id)
-            self._model.remove_job(it.job_id)
-            new_jobs.append(
-                dataclasses.replace(
-                    it.job, source_lang=lang, bilingual=bilingual, burn_in=burn
-                )
-            )
-        ids = self._model.add_jobs(new_jobs)
-        for job_id, job in zip(ids, new_jobs):
-            self._worker.enqueue(job_id, job, engine_settings)
-        self._last_batch_ids = ids
-        if self._batch_bar is not None:
-            self._batch_bar.set_message(self._batch_summary_text())
+        self._batch.change_options()
 
     # ---- 佇列列操作 ----
 
