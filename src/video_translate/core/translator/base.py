@@ -32,3 +32,6 @@ class TranslationEngine(ABC):
     def health_check(self) -> tuple[bool, str]:
         """回傳 (是否可用, 說明訊息)。預設視為可用。"""
         return True, "ok"
+
+    def close(self) -> None:
+        """釋放引擎持有的資源（HTTP 連線等）。預設 no-op；可重複呼叫。"""

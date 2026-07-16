@@ -164,6 +164,66 @@ class TestFactory:
         assert engine._primary._client is None
 
 
+class TestClaudeRetry:
+    """translate_chunk 的行數不符重試（monkeypatch _call，不打 API）。"""
+
+    def _engine_with_responses(self, monkeypatch, responses: list[str]):
+        engine = ClaudeEngine(EngineSettings(claude_api_key="sk-test"))
+        calls: list[str] = []
+        queue = iter(responses)
+
+        def fake_call(message: str) -> str:
+            calls.append(message)
+            return next(queue)
+
+        monkeypatch.setattr(engine, "_call", fake_call)
+        return engine, calls
+
+    def test_retry_on_count_mismatch_then_success(self, monkeypatch):
+        engine, calls = self._engine_with_responses(
+            monkeypatch,
+            [
+                json.dumps({"translations": ["只有一行"]}),  # 行數不符
+                json.dumps({"translations": ["一", "二"]}, ensure_ascii=False),
+            ],
+        )
+        assert engine.translate_chunk(["a", "b"], source_lang="en") == ["一", "二"]
+        assert len(calls) == 2
+        assert "必須恰好為 2" in calls[1]  # 重試要帶明確的行數要求
+
+    def test_second_mismatch_raises(self, monkeypatch):
+        engine, calls = self._engine_with_responses(
+            monkeypatch,
+            [json.dumps({"translations": ["x"]}), json.dumps({"translations": ["y"]})],
+        )
+        with pytest.raises(TranslationError, match="行數不符"):
+            engine.translate_chunk(["a", "b"], source_lang="en")
+        assert len(calls) == 2  # 只重試一次，不無限重試
+
+    def test_invalid_json_also_retries(self, monkeypatch):
+        engine, calls = self._engine_with_responses(
+            monkeypatch,
+            ["not json", json.dumps({"translations": ["好"]}, ensure_ascii=False)],
+        )
+        assert engine.translate_chunk(["a"], source_lang="en") == ["好"]
+        assert len(calls) == 2
+
+    def test_api_error_not_retried(self, monkeypatch):
+        """API 層錯誤（網路/額度/無效 key）直接外拋：帶行數要求重試無意義，
+        永久性錯誤還會白付一次請求。"""
+        engine = ClaudeEngine(EngineSettings(claude_api_key="sk-test"))
+        calls: list[str] = []
+
+        def fake_call(message: str) -> str:
+            calls.append(message)
+            raise TranslationError("Claude API 呼叫失敗：401 invalid api key")
+
+        monkeypatch.setattr(engine, "_call", fake_call)
+        with pytest.raises(TranslationError, match="API 呼叫失敗"):
+            engine.translate_chunk(["a"], source_lang="en")
+        assert len(calls) == 1  # 不重試
+
+
 class _FakeEngine(TranslationEngine):
     """測試用假引擎：依對照表翻譯，可設定 health 與強制失敗。"""
 
@@ -186,38 +246,57 @@ class _FakeEngine(TranslationEngine):
 
 
 class TestFallbackEngine:
+    # 含假名的行：譯文＝原文必然是「沒翻出來」，一定送備援
+    _JA = ["ありがとう", "こんにちは", "さようなら"]
+
     def test_untranslated_lines_go_to_secondary(self):
-        primary = _FakeEngine({"a": "甲"})  # b、c 翻不出來 → 原文回填
-        secondary = _FakeEngine({"b": "乙", "c": "丙"})
+        primary = _FakeEngine({self._JA[0]: "甲"})  # 後兩句翻不出來 → 原文回填
+        secondary = _FakeEngine({self._JA[1]: "乙", self._JA[2]: "丙"})
         engine = FallbackEngine(primary, secondary)
-        out = engine.translate_chunk(["a", "b", "c"], source_lang="ja")
+        out = engine.translate_chunk(list(self._JA), source_lang="ja")
         assert out == ["甲", "乙", "丙"]
-        assert secondary.calls == [["b", "c"]]  # 只補翻沒翻的
+        assert secondary.calls == [self._JA[1:]]  # 只補翻沒翻的
 
     def test_all_translated_skips_secondary(self):
-        primary = _FakeEngine({"a": "甲"})
+        primary = _FakeEngine({self._JA[0]: "甲"})
         secondary = _FakeEngine()
         engine = FallbackEngine(primary, secondary)
-        engine.translate_chunk(["a"], source_lang="ja")
+        engine.translate_chunk([self._JA[0]], source_lang="ja")
         assert secondary.calls == []
+
+    def test_legit_identical_lines_not_retried(self):
+        """純數字、OK、短句等「原文即譯文」不得送備援（誤判浪費推論）。"""
+        primary = _FakeEngine()  # 全部原文回填
+        secondary = _FakeEngine({"OK": "好"})
+        engine = FallbackEngine(primary, secondary)
+        out = engine.translate_chunk(["OK", "123", "DNA"], source_lang="en")
+        assert out == ["OK", "123", "DNA"]
+        assert secondary.calls == []
+
+    def test_english_sentence_identical_is_retried(self):
+        primary = _FakeEngine()
+        secondary = _FakeEngine({"Nice to meet you": "幸會"})
+        engine = FallbackEngine(primary, secondary)
+        out = engine.translate_chunk(["Nice to meet you"], source_lang="en")
+        assert out == ["幸會"]
 
     def test_unhealthy_secondary_keeps_primary_result(self):
         primary = _FakeEngine()
-        secondary = _FakeEngine({"a": "甲"}, healthy=False)
+        secondary = _FakeEngine({self._JA[0]: "甲"}, healthy=False)
         engine = FallbackEngine(primary, secondary)
-        assert engine.translate_chunk(["a"], source_lang="ja") == ["a"]
+        assert engine.translate_chunk([self._JA[0]], source_lang="ja") == [self._JA[0]]
         assert secondary.calls == []
 
     def test_secondary_error_keeps_primary_result(self):
         primary = _FakeEngine()
         secondary = _FakeEngine(error=True)
         engine = FallbackEngine(primary, secondary)
-        assert engine.translate_chunk(["a"], source_lang="ja") == ["a"]
+        assert engine.translate_chunk([self._JA[0]], source_lang="ja") == [self._JA[0]]
 
     def test_health_check_only_once(self):
         primary = _FakeEngine()
-        secondary = _FakeEngine({"a": "甲"})
+        secondary = _FakeEngine({self._JA[0]: "甲"})
         engine = FallbackEngine(primary, secondary)
-        engine.translate_chunk(["a"], source_lang="ja")
-        engine.translate_chunk(["a"], source_lang="ja")
+        engine.translate_chunk([self._JA[0]], source_lang="ja")
+        engine.translate_chunk([self._JA[0]], source_lang="ja")
         assert engine._secondary_ok is True
