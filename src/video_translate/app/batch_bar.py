@@ -8,9 +8,13 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QDialog
+
+if TYPE_CHECKING:
+    from video_translate.app.main_window import MainWindow
 
 from video_translate.app import settings_dialog, widgets
 from video_translate.app.constants import LANG_OPTIONS
@@ -31,7 +35,7 @@ class BatchBarController(QObject):
 
     def __init__(
         self,
-        window,  # noqa: ANN001 - QMainWindow（避免循環 import 不標型別）
+        window: MainWindow,
         model: JobQueueModel,
         worker: PipelineWorker,
         root_layout,  # noqa: ANN001 - QVBoxLayout
