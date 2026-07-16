@@ -5,10 +5,12 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import threading
+from collections import deque
 from pathlib import Path
 
 from .audio import FfmpegNotFoundError, find_ffmpeg
-from .types import ProgressCallback
+from .types import CancelCheck, JobCancelled, ProgressCallback
 
 # ffmpeg 兩層跳脫：先 filter 選項值層（\ ' :），再 filtergraph 層（\ ' [ ] , ;）
 _OPTION_SPECIALS = ("\\", "'", ":")
@@ -100,9 +102,10 @@ def _probe_duration(video: Path) -> float:
             encoding="utf-8",
             errors="replace",
             check=True,
+            timeout=30,
         )
         return float(result.stdout.strip())
-    except (subprocess.CalledProcessError, ValueError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
         return 0.0
 
 
@@ -111,11 +114,13 @@ def burn_subtitles(
     subtitle: Path,
     out: Path,
     on_progress: ProgressCallback | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> Path:
     """把字幕燒錄進影片，回傳輸出路徑。
 
     進度由 `-progress pipe:1` 的 out_time_us 換算秒數回報；
     解析失敗只影響進度顯示，不影響燒錄結果。
+    取消檢查在每個進度事件執行；取消時終止 ffmpeg 並移除半成品輸出。
     """
     ffmpeg = find_burn_ffmpeg()
 
@@ -139,7 +144,25 @@ def burn_subtitles(
         errors="replace",
     )
     assert proc.stdout is not None
+
+    # stderr 必須與 stdout 同步消化：等 stdout EOF 才讀會在 ffmpeg
+    # 大量噴錯塞滿管道緩衝時互等死鎖，故用背景執行緒邊跑邊收（只留尾段供報錯）
+    stderr_tail: deque[str] = deque(maxlen=50)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is not None:
+            for err_line in proc.stderr:
+                stderr_tail.append(err_line)
+
+    drainer = threading.Thread(target=_drain_stderr, daemon=True)
+    drainer.start()
+
+    cancelled = False
     for line in proc.stdout:
+        if should_cancel is not None and should_cancel():
+            cancelled = True
+            proc.terminate()
+            break
         if on_progress is None or total <= 0 or not line.startswith("out_time_us="):
             continue
         try:
@@ -148,7 +171,16 @@ def burn_subtitles(
             continue  # 如 out_time_us=N/A
         on_progress("burn", min(done, total), total, "")
 
-    stderr = proc.stderr.read() if proc.stderr is not None else ""
-    if proc.wait() != 0:
+    code = proc.wait()
+    drainer.join(timeout=5)
+
+    if cancelled:
+        try:
+            out.unlink(missing_ok=True)  # 半成品影片沒有保留價值
+        except OSError:
+            pass
+        raise JobCancelled()
+    if code != 0:
+        stderr = "".join(stderr_tail)
         raise RuntimeError(f"ffmpeg 燒錄失敗：{stderr.strip()[-500:]}")
     return out
