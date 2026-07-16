@@ -922,7 +922,7 @@ def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring, paused_
     assert all(it.job.source_lang == "auto" for it in items)
     old_ids = [it.job_id for it in items]
 
-    import video_translate.app.main_window as mw
+    import video_translate.app.batch_bar as batch_bar_mod
 
     class FakeDialog:
         def __init__(self, job, parent=None):  # noqa: ANN001
@@ -936,12 +936,12 @@ def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring, paused_
         def values(self):  # noqa: ANN202
             return ("ja", True, False)
 
-    original = mw.BatchOptionsDialog
-    mw.BatchOptionsDialog = FakeDialog
+    original = batch_bar_mod.BatchOptionsDialog
+    batch_bar_mod.BatchOptionsDialog = FakeDialog
     try:
         window._change_batch_options()
     finally:
-        mw.BatchOptionsDialog = original
+        batch_bar_mod.BatchOptionsDialog = original
     qapp.processEvents()
 
     items = [window._model.item(r) for r in range(window._model.rowCount())]
@@ -971,7 +971,7 @@ def test_batch_options_skip_jobs_started_during_dialog(
     items = [window._model.item(r) for r in range(window._model.rowCount())]
     started_id = items[0].job_id
 
-    import video_translate.app.main_window as mw
+    import video_translate.app.batch_bar as batch_bar_mod
 
     class FakeDialog:
         def __init__(self, job, parent=None):  # noqa: ANN001
@@ -987,12 +987,12 @@ def test_batch_options_skip_jobs_started_during_dialog(
         def values(self):  # noqa: ANN202
             return ("ja", True, False)
 
-    original = mw.BatchOptionsDialog
-    mw.BatchOptionsDialog = FakeDialog
+    original = batch_bar_mod.BatchOptionsDialog
+    batch_bar_mod.BatchOptionsDialog = FakeDialog
     try:
         window._change_batch_options()
     finally:
-        mw.BatchOptionsDialog = original
+        batch_bar_mod.BatchOptionsDialog = original
     qapp.processEvents()
 
     running = window._model.item_by_id(started_id)
