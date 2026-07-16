@@ -321,7 +321,9 @@ class ModelPullWorker(QThread):
 class GgufDownloadWorker(QThread):
     """內置引擎缺 GGUF 模型時，自動從 Hugging Face 下載並回報進度。"""
 
-    progress = Signal(str)  # 給狀態列的顯示文字
+    # (percent, text)：percent -1＝未知（indeterminate）。帶結構化百分比，
+    # UI 不必從人話文字 regex 反解析（文案一改就靜默退化）
+    progress = Signal(int, str)
     done = Signal(bool, str)  # (downloaded, message)；downloaded=False 且 message 為空＝不適用/取消
 
     def __init__(self, settings: EngineSettings, parent=None) -> None:  # noqa: ANN001
@@ -340,7 +342,7 @@ class GgufDownloadWorker(QThread):
         if model_store.has_gguf(filename):
             self.done.emit(False, "")
             return
-        self.progress.emit(f"下載內置模型 {filename}…")
+        self.progress.emit(-1, f"下載內置模型 {filename}…")
         try:
             model_store.download_gguf(
                 self._settings.embedded_repo,
@@ -358,6 +360,7 @@ class GgufDownloadWorker(QThread):
     def _on_download_progress(self, downloaded: int, total: int | None) -> None:
         # 進度事件非常密集（每個 chunk 一次）：有總大小時先以整數百分比粗篩，
         # 再比照 ModelPullWorker 做文字去重，避免灌爆 signal 佇列
+        percent = -1
         if total:
             percent = downloaded * 100 // total
             if percent == self._last_percent:
@@ -374,14 +377,14 @@ class GgufDownloadWorker(QThread):
             )
         if text != self._last_text:
             self._last_text = text
-            self.progress.emit(text)
+            self.progress.emit(percent, text)
 
 
 class WhisperDownloadWorker(QThread):
     """語音辨識模型預下載（首次設定的步驟 2）；與 pipeline 的
     最後防線共用 model_store 檔案鎖，同時觸發也只會有一方實際下載。"""
 
-    progress = Signal(str)  # 給首次設定卡片的顯示文字
+    progress = Signal(int, str)  # (percent, text)：percent -1＝未知，同 GgufDownloadWorker
     done = Signal(bool, str)  # (downloaded, message)；downloaded=False 且 message 為空＝不適用/取消
 
     def __init__(self, settings: EngineSettings, parent=None) -> None:  # noqa: ANN001
@@ -400,7 +403,7 @@ class WhisperDownloadWorker(QThread):
         if asr.is_whisper_cached(model_name):
             self.done.emit(False, "")
             return
-        self.progress.emit(f"下載語音辨識模型 {model_name}…")
+        self.progress.emit(-1, f"下載語音辨識模型 {model_name}…")
         try:
             model_store.download_whisper(
                 model_name,
@@ -415,6 +418,7 @@ class WhisperDownloadWorker(QThread):
             self.done.emit(True, f"語音辨識模型 {model_name} 下載完成")
 
     def _on_download_progress(self, filename: str, downloaded: int, total: int | None) -> None:
+        percent = -1
         if total:
             percent = downloaded * 100 // total
             if percent == self._last_percent:
@@ -431,4 +435,4 @@ class WhisperDownloadWorker(QThread):
             )
         if text != self._last_text:
             self._last_text = text
-            self.progress.emit(text)
+            self.progress.emit(percent, text)

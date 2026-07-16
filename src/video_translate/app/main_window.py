@@ -6,7 +6,6 @@ worker 事件一律以穩定 job_id 對應（見 job_model / worker 模組說明
 
 from __future__ import annotations
 
-import re
 import time
 from pathlib import Path
 
@@ -350,14 +349,12 @@ class SetupCard(QFrame):
     """首次設定卡片：內置翻譯模型（GGUF）的下載進度與失敗重試。
 
     資料來源重用 GgufDownloadWorker 的 progress/done signal——由 MainWindow
-    把進度文字餵給 show_progress()，失敗時呼叫 show_failure()。
-    進度文字抓得到「NN%」就顯示一般進度，抓不到（準備中等）切 indeterminate
+    把 (百分比, 進度文字) 餵給 show_progress()，失敗時呼叫 show_failure()。
+    百分比未知（-1，準備中等）切 indeterminate
     （同一條 SlimProgressBar，setRange(0, 0) 即滑動動畫）。
     """
 
     retryRequested = Signal()
-
-    _PERCENT_RE = re.compile(r"(\d+)%")
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -400,15 +397,14 @@ class SetupCard(QFrame):
     def _apply_style(self, *_args) -> None:  # noqa: ANN002
         self.setStyleSheet(theme.surface_card_qss("setupCard"))
 
-    def show_progress(self, text: str) -> None:
-        """顯示一次下載進度；文字抓不到百分比時切 indeterminate。"""
+    def show_progress(self, text: str, percent: int = -1) -> None:
+        """顯示一次下載進度；percent < 0（未知）時切 indeterminate。"""
         self._retry_button.hide()
         self._progress.set_error(False)
         self._status_label.setText(text)
-        match = self._PERCENT_RE.search(text)
-        if match:
+        if percent >= 0:
             self._progress.setRange(0, 100)
-            self._progress.setValue(min(int(match.group(1)), 100))
+            self._progress.setValue(min(percent, 100))
         else:
             self._progress.setRange(0, 0)
 
@@ -1478,10 +1474,10 @@ class MainWindow(QMainWindow):
         self._gguf_worker = worker
         worker.start()
 
-    def _on_gguf_progress(self, text: str) -> None:
-        # 首次設定卡片吃同一份進度（從文字抓百分比）；header 只放短句
+    def _on_gguf_progress(self, percent: int, text: str) -> None:
+        # 首次設定卡片吃同一份進度（結構化百分比）；header 只放短句
         prefix = "步驟 1/2：" if self._setup_two_steps else ""
-        self._setup_card.show_progress(f"{prefix}{text}")
+        self._setup_card.show_progress(f"{prefix}{text}", percent)
         if self._current_engine() == "embedded":
             self._health_label.setText("正在下載翻譯模型…")
             self._engine_dot.setToolTip(text)
@@ -1537,9 +1533,9 @@ class MainWindow(QMainWindow):
         self._whisper_worker = worker
         worker.start()
 
-    def _on_whisper_progress(self, text: str) -> None:
+    def _on_whisper_progress(self, percent: int, text: str) -> None:
         prefix = "步驟 2/2：" if self._setup_two_steps else ""
-        self._setup_card.show_progress(f"{prefix}{text}")
+        self._setup_card.show_progress(f"{prefix}{text}", percent)
         if self._current_engine() == "embedded":
             self._health_label.setText("正在下載語音辨識模型…")
             self._engine_dot.setToolTip(text)
@@ -1570,9 +1566,9 @@ class MainWindow(QMainWindow):
         if checker in self._health_workers:
             self._health_workers.remove(checker)
         # finished 發出時 thread 可能尚未完全退出，先 wait 到真正結束。
-        # 注意：不可 deleteLater——若視窗（父物件）先被銷毀，殘留的
-        # DeferredDelete 事件會對 QThread 造成懸掛刪除而 segfault；
-        # checker 以視窗為 parent，交由父物件銷毀即可。
+        # 注意：不可 deleteLater——即使 thread 已結束、甚至先 setParent(None)
+        # 脫鉤，殘留的 DeferredDelete 事件仍會造成懸掛刪除 access violation
+        # （實測兩種寫法都會炸）；checker 以視窗為 parent，交由父物件銷毀。
         checker.wait(3000)
 
     # ---- 關閉 ----
