@@ -11,11 +11,13 @@ JSON 陣列；讀取時略過影片已不存在的項目，壞檔一律當成空
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from video_translate.core.types import Job
 
 _FORMAT_VERSION = 1
+_logger = logging.getLogger(__name__)
 
 
 def pending_path() -> Path:
@@ -50,7 +52,8 @@ def save_pending(jobs: list[Job]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
-        pass  # 持久化失敗不能擋關窗
+        # 持久化失敗不能擋關窗，但要留下痕跡（現場問題唯一線索）
+        _logger.warning("待續跑佇列寫入失敗：%s", path, exc_info=True)
 
 
 def load_pending() -> list[Job]:
@@ -59,7 +62,10 @@ def load_pending() -> list[Job]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         raw_jobs = payload["jobs"]
+    except FileNotFoundError:
+        return []  # 沒有待續跑佇列是常態，不記 log
     except (OSError, ValueError, KeyError, TypeError):
+        _logger.warning("待續跑佇列讀取失敗（視為空佇列）：%s", path, exc_info=True)
         return []
     jobs: list[Job] = []
     for raw in raw_jobs:

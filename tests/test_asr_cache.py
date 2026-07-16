@@ -63,6 +63,25 @@ def test_missing_video_is_noop(tmp_path):
     assert asr_cache.load(gone, "large-v3", "auto") is None
 
 
+def test_clear_removes_all_and_reports_count(video, _tmp_cache_dir):
+    asr_cache.save(video, "large-v3", "auto", _SEGMENTS, "ja")
+    asr_cache.save(video, "large-v3", "ja", _SEGMENTS, "ja")
+    assert asr_cache.clear() == 2
+    assert asr_cache.load(video, "large-v3", "auto") is None
+    assert asr_cache.clear() == 0  # 再清一次：沒東西可刪
+
+
+def test_clear_tolerates_missing_dir(_tmp_cache_dir):
+    assert asr_cache.clear() == 0  # 快取目錄從未建立
+
+
+def test_old_version_cache_is_miss(video, _tmp_cache_dir, monkeypatch):
+    """版本欄位不符（舊版/未來版格式）→ 視為未命中，重新辨識。"""
+    asr_cache.save(video, "large-v3", "auto", _SEGMENTS, "ja")
+    monkeypatch.setattr(asr_cache, "_FORMAT_VERSION", 999)
+    assert asr_cache.load(video, "large-v3", "auto") is None
+
+
 def test_corrupt_cache_is_miss(video, _tmp_cache_dir):
     asr_cache.save(video, "large-v3", "auto", _SEGMENTS, "ja")
     for f in _tmp_cache_dir.glob("*.json"):
