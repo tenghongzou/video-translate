@@ -25,6 +25,20 @@ class TestClampDuration:
         assert segs[0].end <= 10.0
 
 
+class TestSplitLongTranslation:
+    def test_translated_segment_not_split(self):
+        """已帶譯文的過長句不切分：譯文無法對應切分片段，不得靜默丟棄。"""
+        seg = Segment(0.0, 20.0, "很長的句子，" * 10, translation="已翻譯")
+        out = split_long([seg], max_chars=10)
+        assert out == [seg]
+        assert out[0].translation == "已翻譯"
+
+    def test_untranslated_segment_still_split(self):
+        seg = Segment(0.0, 20.0, "很長的句子，" * 10)
+        out = split_long([seg], max_chars=10)
+        assert len(out) > 1
+
+
 class TestNormalize:
     def test_strips_whitespace(self):
         segs = normalize([Segment(0.0, 1.0, "  hello  ")])

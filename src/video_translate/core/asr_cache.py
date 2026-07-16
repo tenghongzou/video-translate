@@ -44,6 +44,8 @@ def load(
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("version") != _FORMAT_VERSION:
+            return None  # 舊/未來版本格式：視為未命中，重新辨識
         segments = [
             Segment(start=float(s["start"]), end=float(s["end"]), text=str(s["text"]))
             for s in payload["segments"]

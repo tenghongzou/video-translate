@@ -64,9 +64,14 @@ class LocalEngine(TranslationEngine):
 
     name = "local"
 
-    def __init__(self, settings: EngineSettings) -> None:
+    def __init__(
+        self, settings: EngineSettings, transport: httpx.BaseTransport | None = None
+    ) -> None:
+        # transport 供測試注入 MockTransport（比照 ollama.py），正常使用留 None
         self._settings = settings
-        self._client = httpx.Client(base_url=settings.local_base_url, timeout=_TIMEOUT)
+        self._client = httpx.Client(
+            base_url=settings.local_base_url, timeout=_TIMEOUT, transport=transport
+        )
 
     def translate_chunk(
         self,
@@ -100,6 +105,9 @@ class LocalEngine(TranslationEngine):
             f"自訂引擎翻譯失敗（{self._settings.local_base_url}）：{last_error}"
         ) from last_error
 
+    def close(self) -> None:
+        self._client.close()
+
     def health_check(self) -> tuple[bool, str]:
         try:
             resp = self._client.get("/models")
@@ -107,6 +115,12 @@ class LocalEngine(TranslationEngine):
         except httpx.HTTPError:
             return False, "無法連線到自訂 API 端點，請確認服務（如 Ollama）已啟動並已準備模型"
         model = self._settings.local_model
-        if model in resp.text:  # 子字串比對即可
+        try:
+            ids = [str(m.get("id", "")) for m in resp.json().get("data", [])]
+        except (ValueError, AttributeError, TypeError):
+            ids = []
+        # 精確比對模型 id（或帶 tag 的變體，llama3 ↔ llama3:latest）；
+        # 舊的「子字串出現在整段回應」會被短模型名誤判為存在
+        if any(i == model or i.startswith(f"{model}:") for i in ids):
             return True, f"自訂引擎就緒（模型：{model}）"
         return False, f"自訂引擎已連線，但找不到模型 {model}，請先準備模型（如 ollama pull）"

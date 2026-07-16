@@ -36,6 +36,8 @@ def _translate(
     should_cancel: CancelCheck | None,
     glossary: dict[str, str] | None = None,
 ) -> None:
+    from .translator.base import TranslationError
+
     total = len(segments)
     context = ""
     for offset in range(0, total, CHUNK_SIZE):
@@ -47,6 +49,11 @@ def _translate(
             context=context,
             glossary=glossary,
         )
+        # base.py 的契約：行數必須相等。違約的引擎不能靜默截斷成錯位字幕
+        if len(translations) != len(chunk):
+            raise TranslationError(
+                f"翻譯引擎回傳 {len(translations)} 行，與輸入 {len(chunk)} 行不符"
+            )
         for seg, translation in zip(chunk, translations):
             seg.translation = translation
         context = "\n".join(translations[-CONTEXT_LINES:])
@@ -77,6 +84,7 @@ def _verify(
     should_cancel: CancelCheck | None,
     glossary: dict[str, str] | None = None,
 ) -> None:
+    from .translator.base import TranslationError
     from .zh_tw import contains_simplified, to_zh_tw
 
     total = len(segments)
@@ -85,12 +93,47 @@ def _verify(
         text = to_zh_tw(seg.translation or seg.text)
         if contains_simplified(text):
             # 殘留簡體：單句重翻一次，最後仍以 to_zh_tw 結果落盤
-            retry = engine.translate_chunk(
-                [seg.text], source_lang=source_lang, glossary=glossary
-            )
-            text = to_zh_tw(retry[0])
+            try:
+                retry = engine.translate_chunk(
+                    [seg.text], source_lang=source_lang, glossary=glossary
+                )
+                text = to_zh_tw(retry[0])
+            except TranslationError:
+                # 校驗是品質加分項：此時整批翻譯已完成，重翻的暫時性失敗
+                # （API 斷線、額度）不能賠掉全部成果，降級保留機械轉換結果
+                pass
         seg.translation = text
         on_progress("verify", i, total, text)
+
+
+def _fail_fast(job: Job, settings: EngineSettings) -> None:
+    """開工前的快速檢查：避免數十分鐘的辨識跑完才發現必然失敗。
+
+    中文影片不需要翻譯引擎；auto 也先驗引擎——引擎壞掉時「辨識完才爆」的
+    代價，遠大於「中文影片＋引擎沒設好」這種罕見組合被誤擋的代價。
+    """
+    from .translator import create_engine
+    from .translator.base import TranslationError
+
+    if not job.video_path.is_file():
+        raise FileNotFoundError(f"找不到影片檔：{job.video_path}")
+    if is_chinese(job.source_lang):
+        return
+    if job.engine == "embedded" and not model_store.has_gguf(settings.embedded_filename):
+        # 模型缺失由管線自動下載，不算失敗（health_check 此時必然報缺模型），
+        # 但 llama-cpp 不可用時要先擋，別讓使用者白下載 4.3 GB
+        from .translator.embedded import _llama_cpp_available
+
+        if not _llama_cpp_available():
+            raise TranslationError("內置引擎不可用：llama-cpp-python 未安裝")
+        return
+    engine = create_engine(job.engine, settings)
+    try:
+        ok, message = engine.health_check()
+    finally:
+        engine.close()
+    if not ok:
+        raise TranslationError(message)
 
 
 def _ensure_embedded_model(
@@ -136,8 +179,13 @@ def run(
     """執行完整管線，回傳輸出字幕路徑。"""
     from .translator import create_engine
 
+    _fail_fast(job, settings)
+
     # ⓪ 術語表（可選）
     glossary = load_glossary(job.glossary_path) if job.glossary_path is not None else None
+    if glossary and job.engine in ("embedded", "local"):
+        # 逐段翻譯模型（Hunyuan-MT）不吃術語表：明講而不是無聲失效
+        on_progress("transcribe", 0, 0, "注意：內置／自訂引擎不使用術語表，術語表將被忽略")
 
     # ① 語音辨識（PyAV 直接解碼影片，不經 wav 中繼檔）。
     # 辨識結果有快取：翻譯失敗重試時直接續跑翻譯，不重付數十分鐘的辨識
@@ -172,11 +220,14 @@ def run(
         if job.engine == "embedded":
             _ensure_embedded_model(settings, on_progress, should_cancel)
         engine = create_engine(job.engine, settings)
-        on_progress("translate", 0, len(segments), "準備翻譯…")
-        _translate(segments, source_lang, engine, on_progress, should_cancel, glossary)
+        try:
+            on_progress("translate", 0, len(segments), "準備翻譯…")
+            _translate(segments, source_lang, engine, on_progress, should_cancel, glossary)
 
-        on_progress("verify", 0, len(segments), "")
-        _verify(segments, source_lang, engine, on_progress, should_cancel, glossary)
+            on_progress("verify", 0, len(segments), "")
+            _verify(segments, source_lang, engine, on_progress, should_cancel, glossary)
+        finally:
+            engine.close()
 
     # ⑤ 輸出字幕（依副檔名選擇 writer）
     out = job.resolved_output_path()
@@ -194,6 +245,6 @@ def run(
             _check_cancel(should_cancel)
             burned = job.video_path.with_name(job.video_path.stem + ".zh-TW.mp4")
             on_progress("burn", 0, 1, str(burned))
-            burn_subtitles(job.video_path, out, burned, on_progress)
+            burn_subtitles(job.video_path, out, burned, on_progress, should_cancel)
             on_progress("burn", 1, 1, str(burned))
     return out

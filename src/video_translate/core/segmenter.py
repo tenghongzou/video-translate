@@ -80,6 +80,12 @@ def split_long(segments: list[Segment], max_chars: int = 42) -> list[Segment]:
             result.append(seg)  # 無標點可切
             continue
 
+        if seg.translation is not None:
+            # 譯文無法對應切分後的片段：已翻譯的句子保持原樣，
+            # 避免未來調整管線順序時譯文被靜默丟棄
+            result.append(seg)
+            continue
+
         total_chars = sum(len(p) for p in parts)
         duration = seg.end - seg.start
         cursor = seg.start

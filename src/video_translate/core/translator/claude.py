@@ -90,10 +90,14 @@ class ClaudeEngine(TranslationEngine):
         glossary: dict[str, str] | None = None,
     ) -> list[str]:
         user_message = build_user_message(lines, context=context, glossary=glossary)
+        # _call 的失敗（網路/額度/無效 key）直接外拋：帶「行數要求」重試
+        # 對 API 錯誤毫無意義，永久性錯誤（401）還會白付一次請求；
+        # 暫時性網路錯誤 anthropic SDK 內部已有重試
+        text = self._call(user_message)
         try:
-            return parse_translations(self._call(user_message), len(lines))
+            return parse_translations(text, len(lines))
         except TranslationError:
-            # 行數不符（或解析失敗）重試一次，明確指出行數要求
+            # 只有解析失敗/行數不符才重試一次，明確指出行數要求
             retry_message = (
                 f"{user_message}\n\n"
                 f"注意：translations 陣列長度必須恰好為 {len(lines)}，"
