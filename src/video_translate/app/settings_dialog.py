@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QTabWidget,
@@ -63,23 +64,32 @@ def open_settings() -> QSettings:
     return QSettings(SETTINGS_ORG, SETTINGS_APP)
 
 
-def _read_api_key() -> str | None:
-    """讀系統金鑰圈的 API Key；任何 keyring 例外一律視為未設定。"""
+def _read_api_key() -> tuple[str | None, bool]:
+    """讀系統金鑰圈的 API Key，回傳 (key, 讀取是否成功)。
+
+    讀取失敗（keyring 後端暫時不可用）≠ 未設定：呼叫端不得把失敗時的
+    空欄位存回去，否則會把使用者原本好好的 key 無聲刪掉。
+    """
     try:
-        return keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME)
+        return keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME), True
     except Exception:  # noqa: BLE001
-        return None
+        return None, False
 
 
-def _write_api_key(key: str) -> None:
-    """寫入 API Key；空字串代表刪除。keyring 例外一律容忍（不阻斷儲存）。"""
+def _write_api_key(key: str) -> bool:
+    """寫入 API Key（空字串代表刪除），回傳是否成功；例外不外拋。"""
     try:
         if key:
             keyring.set_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME, key)
         else:
-            keyring.delete_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME)
+            existing, ok = _read_api_key()
+            if not ok:
+                return False  # 後端不可用，無從得知有沒有 key，不能宣稱刪除成功
+            if existing:
+                keyring.delete_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME)
+        return True
     except Exception:  # noqa: BLE001
-        pass
+        return False
 
 
 def load_engine_settings() -> EngineSettings:
@@ -90,7 +100,7 @@ def load_engine_settings() -> EngineSettings:
         local_base_url=str(s.value("local_base_url", d.local_base_url)) or d.local_base_url,
         local_model=str(s.value("local_model", d.local_model)) or d.local_model,
         claude_model=str(s.value("claude_model", d.claude_model)) or d.claude_model,
-        claude_api_key=_read_api_key() or None,
+        claude_api_key=_read_api_key()[0] or None,
         claude_cli_model=str(s.value("claude_cli_model", d.claude_cli_model)) or d.claude_cli_model,
         whisper_model=str(s.value("whisper_model", d.whisper_model)) or d.whisper_model,
         embedded_repo=str(s.value("embedded_repo", d.embedded_repo)) or d.embedded_repo,
@@ -311,7 +321,11 @@ class SettingsDialog(QDialog):
         self._local_url_edit.setText(str(s.value("local_base_url", d.local_base_url)))
         self._local_model_edit.setText(str(s.value("local_model", d.local_model)))
         self._claude_model_edit.setText(str(s.value("claude_model", d.claude_model)))
-        self._api_key_edit.setText(_read_api_key() or "")
+        key, key_ok = _read_api_key()
+        self._api_key_readable = key_ok  # 讀取失敗時，儲存不得把空欄位當「要刪除」
+        self._api_key_edit.setText(key or "")
+        if not key_ok:
+            self._api_key_edit.setPlaceholderText("金鑰圈暫時無法讀取——留空可保留原有 Key")
 
         cli_model = str(s.value("claude_cli_model", d.claude_cli_model))
         cli_idx = CLAUDE_CLI_MODELS.index(cli_model) if cli_model in CLAUDE_CLI_MODELS else 0
@@ -332,7 +346,16 @@ class SettingsDialog(QDialog):
         s.setValue("claude_cli_model", CLAUDE_CLI_MODELS[self._cli_model_combo.currentIndex()])
         s.setValue("glossary_path", self._glossary_edit.text().strip())
         s.setValue("output_format", OUTPUT_FORMATS[self._format_combo.currentIndex()])
-        _write_api_key(self._api_key_edit.text().strip())
+        new_key = self._api_key_edit.text().strip()
+        # 金鑰圈讀取失敗時欄位是空的，不能把「空」當成使用者要刪除：
+        # 只有讀取成功（空值＝真的要刪）或使用者輸入了新值才寫入
+        if self._api_key_readable or new_key:
+            if not _write_api_key(new_key):
+                QMessageBox.warning(
+                    self,
+                    "無法存取系統金鑰圈",
+                    "API Key 沒有儲存成功（其他設定已儲存）。\n請稍後再試一次。",
+                )
         self.accept()
 
     # ---- 術語表挑選 ----

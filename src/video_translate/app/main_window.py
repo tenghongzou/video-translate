@@ -7,6 +7,7 @@ worker 事件一律以穩定 job_id 對應（見 job_model / worker 模組說明
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 import dataclasses
@@ -554,6 +555,7 @@ class MainWindow(QMainWindow):
         self._gguf_attempted: set[tuple[str, str]] = set()  # (repo, filename) 每會話只自動下載一次
         self._whisper_worker: WhisperDownloadWorker | None = None
         self._whisper_attempted: set[str] = set()  # 每會話只自動下載一次
+        self._closing = False  # 關窗收尾中：擋掉重入的 closeEvent
         self._health_infobar: widgets.InlineBanner | None = None  # 引擎未就緒的常駐橫幅
         self._batch_bar: widgets.InlineBanner | None = None  # 本批選項確認條
         self._last_batch_ids: list[int] = []  # 最近一次拖入的 job_id（本批選項對象）
@@ -1029,6 +1031,21 @@ class MainWindow(QMainWindow):
         glossary = settings_dialog.load_glossary_path()
         fmt = settings_dialog.load_output_format()
         suffix = ".zh-TW.vtt" if fmt == "vtt" else ".zh-TW.srt"
+        # 去重：同批重複與「已在排隊/處理中」的不重排（兩份工作寫同一個
+        # 輸出檔）；已結束（done/error/cancelled）的允許重新加入
+        active = {
+            self._model.item(row).job.video_path
+            for row in range(self._model.rowCount())
+            if self._model.item(row).status in ("running", "queued")
+        }
+        deduped: list[Path] = []
+        skipped = 0
+        for p in paths:
+            if p in active:
+                skipped += 1
+                continue
+            active.add(p)
+            deduped.append(p)
         jobs = [
             Job(
                 video_path=p,
@@ -1039,8 +1056,10 @@ class MainWindow(QMainWindow):
                 output_path=p.with_name(p.stem + suffix),
                 glossary_path=glossary,
             )
-            for p in paths
+            for p in deduped
         ]
+        if skipped:
+            self._show_transient_banner(f"已略過 {skipped} 支已在佇列中的影片")
         if not jobs:
             return
         job_ids = self._model.add_jobs(jobs)
@@ -1060,17 +1079,17 @@ class MainWindow(QMainWindow):
         job_ids = self._model.add_jobs(jobs)
         for job_id, job in zip(job_ids, jobs):
             self._worker.enqueue(job_id, job, self._engine_settings)
-        bar = widgets.InlineBanner(
-            f"已恢復上次未完成的 {len(jobs)} 支影片，繼續處理中",
-            self.centralWidget(),
-            tone="info",
-        )
+        self._show_transient_banner(f"已恢復上次未完成的 {len(jobs)} 支影片，繼續處理中")
+
+    def _show_transient_banner(self, message: str, timeout_ms: int = 10000) -> None:
+        """插入自動關閉的一次性訊息橫幅（插在 header 分隔線之後）。"""
+        bar = widgets.InlineBanner(message, self.centralWidget(), tone="info")
         bar.closed.connect(self._on_transient_banner_closed)
         self._root_layout.insertWidget(2, bar)
         timer = QTimer(bar)
         timer.setSingleShot(True)
         timer.timeout.connect(bar._on_close_clicked)
-        timer.start(10000)
+        timer.start(timeout_ms)
 
     def _on_transient_banner_closed(self) -> None:
         bar = self.sender()
@@ -1137,11 +1156,22 @@ class MainWindow(QMainWindow):
         dialog = BatchOptionsDialog(items[0].job, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        # 對話框是 modal、可能開著很久，期間 worker 持續 dequeue——
+        # 用開啟前的快照會把「已開始跑」的工作移除又重排（隱形續跑＋
+        # 重複處理）。套用前依「最新」狀態重新過濾一次
+        items = [
+            it
+            for it in items
+            if (fresh := self._model.item_by_id(it.job_id)) is not None
+            and fresh.status == "queued"
+        ]
+        if not items:
+            return  # 對話框開著期間全部已開始或結束，來不及改
         lang, bilingual, burn = dialog.values()
         engine_settings = settings_dialog.load_engine_settings()
         new_jobs = []
         for it in items:
-            self._worker.remove_queued(it.job_id)
+            self._worker.request_cancel(it.job_id)
             self._model.remove_job(it.job_id)
             new_jobs.append(
                 dataclasses.replace(
@@ -1158,17 +1188,17 @@ class MainWindow(QMainWindow):
     # ---- 佇列列操作 ----
 
     def _on_remove_requested(self, job_id: int) -> None:
-        """移除佇列列：queued 需通知 worker 略過；cancelled 只清 UI
+        """移除佇列列：queued 需通知 worker 取消；cancelled 只清 UI
         （已結束的 id 不進 worker 的略過集合，避免集合殘留）。"""
         item = self._model.item_by_id(job_id)
         if item is not None and item.status == "queued":
-            self._worker.remove_queued(job_id)
+            self._worker.request_cancel(job_id)
         self._model.remove_job(job_id)
 
     def _on_cancel_requested(self, job_id: int) -> None:
         item = self._model.item_by_id(job_id)
         if item is not None and item.status == "running":
-            self._worker.request_cancel_current()
+            self._worker.request_cancel(job_id)
 
     def _on_retry_requested(self, job_id: int) -> None:
         """重試：換發新 job_id 後以原 Job 重新排入佇列。"""
@@ -1190,17 +1220,22 @@ class MainWindow(QMainWindow):
             self._on_retry_requested(job_id)
 
     def _on_cancel_current(self) -> None:
-        """處理中場景的「取消目前工作」。"""
-        self._worker.request_cancel_current()
+        """處理中場景的「取消目前工作」：以 job_id 指名，不誤傷下一支。"""
+        for row in range(self._model.rowCount()):
+            item = self._model.item(row)
+            if item.status == "running":
+                self._worker.request_cancel(item.job_id)
+                return
 
     def _cancel_all(self) -> None:
-        """佇列標頭的「全部取消」：排隊中的直接標取消，進行中的送取消旗標。"""
+        """佇列標頭的「全部取消」：排隊中與進行中的都以 job_id 指名取消。"""
         for row in range(self._model.rowCount()):
             item = self._model.item(row)
             if item.status == "queued":
-                self._worker.remove_queued(item.job_id)
+                self._worker.request_cancel(item.job_id)
                 self._model.set_status(item.job_id, "cancelled")
-        self._worker.request_cancel_current()
+            elif item.status == "running":
+                self._worker.request_cancel(item.job_id)
 
     # ---- 系統通知與播報 ----
 
@@ -1564,29 +1599,50 @@ class MainWindow(QMainWindow):
         return reply == QMessageBox.StandardButton.Yes
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        if self._closing:
+            # 收尾期間（下方 pump event loop 時）使用者再按關閉 → 忽略
+            event.ignore()
+            return
         if not self._confirm_close():
             event.ignore()
             return
-        # 未完成的工作寫入待續跑佇列（沒有就清掉舊檔），下次開啟自動繼續
-        queue_store.save_pending(
-            [
-                self._model.item(row).job
-                for row in range(self._model.rowCount())
-                if self._model.item(row).status in ("running", "queued")
-            ]
-        )
+        self._closing = True
+        # 先記下要續跑的工作 id：收尾期間跑完的，存檔時以最終狀態剔除，
+        # 避免「收尾 30 秒內完成的工作下次開啟又整支重跑」
+        pending_ids = {
+            self._model.item(row).job_id
+            for row in range(self._model.rowCount())
+            if self._model.item(row).status in ("running", "queued")
+        }
         self._tray.hide()
         # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
         self._health_token += 1
-        # 1) 停掉 pipeline worker：等 thread 完全退出後再斷線，
-        #    避免關窗後殘留的 queued signal 打到已銷毀的視窗。
-        #    whisper 模型載入／音訊解碼本身無法中斷（GPU 初始化可達十數秒），
-        #    3 秒常常等不到 → QThread 活過視窗銷毀 → 直譯器關閉時
-        #    fail-fast（0xC0000409）。放寬到 30 秒：關窗本來就在收尾，
-        #    多等幾秒換取不崩潰。
+        # 1) 先通知所有背景執行緒停止（取消旗標／停止迴圈），再一起等
         self._worker.stop()
-        self._worker.wait(30000)
+        for downloader in (self._pull_worker, self._gguf_worker, self._whisper_worker):
+            if downloader is not None:
+                downloader.cancel()
+        # 2) 邊處理事件邊等執行緒退出。whisper 模型載入／GPU 初始化本身
+        #    無法中斷（可達十數秒），在 GUI 執行緒同步 wait() 超過 5 秒
+        #    Windows 就顯示「沒有回應」，使用者強制結束反而觸發想避免的
+        #    0xC0000409。改在此 pump event loop：UI 保持回應、進度與最終
+        #    狀態照常送達 model；30 秒仍未退出才放棄等待（風險同舊行為）。
+        self.setEnabled(False)  # 收尾期間擋掉一切互動
+        threads = [self._worker, *self._health_workers]
+        threads += [
+            w
+            for w in (self._pull_worker, self._gguf_worker, self._whisper_worker)
+            if w is not None
+        ]
+        deadline = time.monotonic() + 30.0
+        while any(t.isRunning() for t in threads) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            for t in threads:
+                if t.wait(50):
+                    break  # 有執行緒剛退出 → 立刻回頭重驗全部
+        # 3) 執行緒都停了（或逾時放棄）才斷線：先前殘留的 queued signal
+        #    已在上方 pump 時送達，不會打到銷毀後的視窗
         _disconnect_all(
             self._worker.jobStarted,
             self._worker.progress,
@@ -1594,35 +1650,23 @@ class MainWindow(QMainWindow):
             self._worker.jobFailed,
             self._worker.jobCancelled,
         )
-        # 2) 健康檢查 thread：先斷線再等到真正結束（health check 很短）
         for checker in list(self._health_workers):
             _disconnect_all(checker.result, checker.finished)
-            checker.wait(3000)
         self._health_workers.clear()
-        # 3) 模型下載 thread：設取消旗標（pull 會在下一個進度事件間中止）
-        if self._pull_worker is not None:
-            _disconnect_all(
-                self._pull_worker.progress, self._pull_worker.done, self._pull_worker.finished
-            )
-            self._pull_worker.cancel()
-            self._pull_worker.wait(5000)
-            self._pull_worker = None
-        # 4) GGUF 下載 thread：比照 pull worker 收尾
-        if self._gguf_worker is not None:
-            _disconnect_all(
-                self._gguf_worker.progress, self._gguf_worker.done, self._gguf_worker.finished
-            )
-            self._gguf_worker.cancel()
-            self._gguf_worker.wait(5000)
-            self._gguf_worker = None
-        # 5) whisper 下載 thread：同上（chunk 邊界取消，.part 保留供續傳）
-        if self._whisper_worker is not None:
-            _disconnect_all(
-                self._whisper_worker.progress,
-                self._whisper_worker.done,
-                self._whisper_worker.finished,
-            )
-            self._whisper_worker.cancel()
-            self._whisper_worker.wait(5000)
-            self._whisper_worker = None
+        for downloader in (self._pull_worker, self._gguf_worker, self._whisper_worker):
+            if downloader is not None:
+                _disconnect_all(downloader.progress, downloader.done, downloader.finished)
+        self._pull_worker = None
+        self._gguf_worker = None
+        self._whisper_worker = None
+        # 4) 依「最終」狀態寫入待續跑佇列：收尾期間完成的不再存（done），
+        #    被關窗中斷的（cancelled/仍 running）與排隊中的照存，下次自動繼續
+        queue_store.save_pending(
+            [
+                self._model.item(row).job
+                for row in range(self._model.rowCount())
+                if self._model.item(row).job_id in pending_ids
+                and self._model.item(row).status != "done"
+            ]
+        )
         super().closeEvent(event)

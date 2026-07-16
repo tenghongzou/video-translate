@@ -131,6 +131,52 @@ def test_settings_dialog_open_close(qapp, temp_settings, fake_keyring) -> None:
     qapp.processEvents()
 
 
+def test_keyring_read_failure_does_not_delete_key(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """金鑰圈讀取失敗 → 欄位顯示為空 → 按儲存不得把原有 key 無聲刪掉。"""
+    from video_translate.app.settings_dialog import (
+        KEYRING_API_KEY_NAME,
+        KEYRING_SERVICE,
+        SettingsDialog,
+    )
+
+    fake_keyring.store[(KEYRING_SERVICE, KEYRING_API_KEY_NAME)] = "sk-original"
+    fail = {"on": True}
+    real_get = fake_keyring.get_password
+
+    def flaky_get(service: str, name: str):  # noqa: ANN202
+        if fail["on"]:
+            raise RuntimeError("keyring backend down")
+        return real_get(service, name)
+
+    monkeypatch.setattr(fake_keyring, "get_password", flaky_get)
+    dialog = SettingsDialog()
+    assert dialog._api_key_edit.text() == ""  # 讀不到 → 空欄位
+    dialog._on_save()  # 儲存其他設定，但不得把空欄位當「刪除 key」
+    qapp.processEvents()
+
+    fail["on"] = False
+    assert fake_keyring.store[(KEYRING_SERVICE, KEYRING_API_KEY_NAME)] == "sk-original"
+
+
+def test_clearing_api_key_still_deletes(qapp, temp_settings, fake_keyring) -> None:
+    """讀取正常時清空欄位＝真的要刪除，行為不變。"""
+    from video_translate.app.settings_dialog import (
+        KEYRING_API_KEY_NAME,
+        KEYRING_SERVICE,
+        SettingsDialog,
+    )
+
+    fake_keyring.store[(KEYRING_SERVICE, KEYRING_API_KEY_NAME)] = "sk-old"
+    dialog = SettingsDialog()
+    assert dialog._api_key_edit.text() == "sk-old"
+    dialog._api_key_edit.setText("")
+    dialog._on_save()
+    qapp.processEvents()
+    assert (KEYRING_SERVICE, KEYRING_API_KEY_NAME) not in fake_keyring.store
+
+
 def test_main_window_then_dialog_no_crash(qapp, temp_settings, fake_keyring) -> None:
     """回歸：關窗後殘留的 QThread/queued signal 不得在後續 processEvents 崩潰。
 
@@ -378,6 +424,35 @@ def test_confirm_close_no_active_jobs_skips_dialog(qapp, temp_settings, fake_key
     qapp.processEvents()
 
 
+def test_close_persists_final_statuses(
+    qapp, temp_settings, fake_keyring, tmp_path
+) -> None:
+    """關窗存檔依收尾後的最終狀態：done 不存、被關窗中斷的照存（關窗＝暫停）。"""
+    from video_translate.app import queue_store
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    active_video = tmp_path / "active.mp4"
+    active_video.write_bytes(b"x")
+    done_video = tmp_path / "done.mp4"
+    done_video.write_bytes(b"x")
+    ids = window._model.add_jobs(
+        [Job(video_path=active_video), Job(video_path=done_video)]
+    )
+    window._model.set_status(ids[1], "done", output_path=tmp_path / "done.zh-TW.srt")
+    qapp.processEvents()
+
+    window._confirm_close = lambda: True
+    assert window.close()  # 收尾會 pump event loop，回來時執行緒已停
+    qapp.processEvents()
+
+    pending = queue_store.load_pending()
+    assert [j.video_path for j in pending] == [active_video]
+
+
 # ---- 空狀態切換 / 清除鈕條件顯示 / 選單 / 標題進度 ----
 
 
@@ -580,7 +655,7 @@ def test_worker_skips_removed_queued_job(qapp, monkeypatch, tmp_path) -> None:
 
     worker.enqueue(1, Job(video_path=Path("a.mp4")), EngineSettings())
     worker.enqueue(2, Job(video_path=Path("b.mp4")), EngineSettings())
-    worker.remove_queued(1)
+    worker.request_cancel(1)
     worker.start()
     try:
         deadline = time.monotonic() + 5.0
@@ -595,6 +670,54 @@ def test_worker_skips_removed_queued_job(qapp, monkeypatch, tmp_path) -> None:
     assert cancelled == [1]
     assert finished == [2]
     assert ran == ["b.mp4"]  # 被移除的 a.mp4 不會進 pipeline
+
+
+def test_cancel_by_id_does_not_hit_next_job(qapp, monkeypatch, tmp_path) -> None:
+    """取消已結束的工作 A 時，worker 已換到 B → B 不得被誤取消（迴歸：
+    舊的 request_cancel_current 沒有 job_id 語意）。"""
+    import threading
+
+    from video_translate.app import worker as worker_mod
+
+    b_started = threading.Event()
+    release_b = threading.Event()
+
+    def fake_run(job, settings, on_progress, should_cancel=None):  # noqa: ANN001, ANN202
+        if job.video_path.name == "b.mp4":
+            b_started.set()
+            release_b.wait(timeout=5)
+            if should_cancel is not None and should_cancel():
+                from video_translate.core.types import JobCancelled
+
+                raise JobCancelled()
+        return tmp_path / (job.video_path.stem + ".zh-TW.srt")
+
+    monkeypatch.setattr(worker_mod.pipeline, "run", fake_run)
+
+    worker = worker_mod.PipelineWorker()
+    finished: list[int] = []
+    cancelled: list[int] = []
+    worker.jobFinished.connect(lambda job_id, _p: finished.append(job_id))
+    worker.jobCancelled.connect(cancelled.append)
+    worker.enqueue(1, Job(video_path=Path("a.mp4")), EngineSettings())
+    worker.enqueue(2, Job(video_path=Path("b.mp4")), EngineSettings())
+    worker.start()
+    try:
+        assert b_started.wait(timeout=5)  # A 已完成、B 正在跑
+        worker.request_cancel(1)  # 對「已結束的 A」按取消：B 不得中槍
+        release_b.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and 2 not in finished:
+            qapp.processEvents()
+            time.sleep(0.01)
+    finally:
+        release_b.set()
+        worker.stop()
+        worker.wait(3000)
+    qapp.processEvents()
+
+    assert finished == [1, 2]  # B 正常完成
+    assert cancelled == []
 
 
 # ---- Phase 0：首次設定卡片（中文直通不下載）與佇列列/拖放區補強 ----
@@ -810,6 +933,62 @@ def test_batch_options_bar_and_change(qapp, temp_settings, fake_keyring, paused_
     assert all(it.job_id not in old_ids for it in items)  # 換發新 id
     assert "日文 · 雙語" in window._batch_bar._message_label.text()
     assert "日文 · 雙語" in items[0].stage_text  # 等待列帶出本批選項
+
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
+def test_batch_options_skip_jobs_started_during_dialog(
+    qapp, temp_settings, fake_keyring, paused_worker
+) -> None:
+    """對話框開啟期間開始跑的工作：套用時不得移除/重排（過期快照迴歸）。"""
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+
+    window._on_files_dropped([Path(f"{n}.mp4") for n in "ab"])
+    qapp.processEvents()
+    items = [window._model.item(r) for r in range(window._model.rowCount())]
+    started_id = items[0].job_id
+
+    import video_translate.app.main_window as mw
+
+    class FakeDialog:
+        def __init__(self, job, parent=None):  # noqa: ANN001
+            pass
+
+        def exec(self):  # noqa: ANN202
+            # 模擬對話框開著期間 worker dequeue 了第一支
+            window._model.set_status(started_id, "running")
+            from PySide6.QtWidgets import QDialog
+
+            return QDialog.DialogCode.Accepted
+
+        def values(self):  # noqa: ANN202
+            return ("ja", True, False)
+
+    original = mw.BatchOptionsDialog
+    mw.BatchOptionsDialog = FakeDialog
+    try:
+        window._change_batch_options()
+    finally:
+        mw.BatchOptionsDialog = original
+    qapp.processEvents()
+
+    running = window._model.item_by_id(started_id)
+    assert running is not None  # 進行中的列還在，沒有被隱形移除
+    assert running.status == "running"
+    assert running.job.source_lang == "auto"  # 新選項不套用到已開始的工作
+    others = [
+        window._model.item(r)
+        for r in range(window._model.rowCount())
+        if window._model.item(r).job_id != started_id
+    ]
+    assert len(others) == 1  # 仍在等待的那支被重排一次，沒有重複
+    assert others[0].job.source_lang == "ja"
 
     window._confirm_close = lambda: True
     window.close()
