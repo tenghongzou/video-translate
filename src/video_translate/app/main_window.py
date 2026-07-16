@@ -44,28 +44,15 @@ from video_translate.app.batch_bar import BatchBarController
 from video_translate.app.constants import LANG_OPTIONS, WINDOW_TITLE
 from video_translate.app.drop_zone import DropZone, _extract_video_paths
 from video_translate.app.job_model import JobQueueModel
+from video_translate.app.model_setup import ModelSetupController
+from video_translate.app.qt_utils import disconnect_all
 from video_translate.app.queue_widgets import JobListPanel
 from video_translate.app.settings_dialog import ENGINE_OPTIONS, SettingsDialog
 from video_translate.app.setup_card import SetupCard
-from video_translate.app.worker import (
-    GgufDownloadWorker,
-    HealthCheckWorker,
-    ModelPullWorker,
-    PipelineWorker,
-    WhisperDownloadWorker,
-)
+from video_translate.app.worker import PipelineWorker
 from video_translate.core.types import Job
 
 _SIDEBAR_WIDTH = 260  # 佇列側欄寬度（px）
-
-
-def _disconnect_all(*signals) -> None:  # noqa: ANN002
-    """斷開 signal 的所有連線；沒有任何連線時 Qt 會丟例外，一律容忍。"""
-    for sig in signals:
-        try:
-            sig.disconnect()
-        except (RuntimeError, TypeError):
-            pass
 
 
 class MainWindow(QMainWindow):
@@ -77,23 +64,10 @@ class MainWindow(QMainWindow):
 
         self._settings_store = settings_dialog.open_settings()
         self._engine_settings = settings_dialog.load_engine_settings()
-        self._health_workers: list[HealthCheckWorker] = []
-        self._health_token = 0
-        self._pull_worker: ModelPullWorker | None = None
-        self._pull_attempted: set[tuple[str, str]] = set()  # (base_url, model) 每會話只自動 pull 一次
-        self._gguf_worker: GgufDownloadWorker | None = None
-        self._gguf_attempted: set[tuple[str, str]] = set()  # (repo, filename) 每會話只自動下載一次
-        self._whisper_worker: WhisperDownloadWorker | None = None
-        self._whisper_attempted: set[str] = set()  # 每會話只自動下載一次
         self._closing = False  # 關窗收尾中：擋掉重入的 closeEvent
-        self._health_infobar: widgets.InlineBanner | None = None  # 引擎未就緒的常駐橫幅
-        self._last_health_ok: bool | None = None  # 上次健康結果；同一狀態不重複彈 InfoBar
-        self._last_health_message = ""  # 最近一次健康訊息（稍後再說時餵給 banner）
-        # 首次設定同意狀態：模型下載必須經使用者明確同意才開始
-        self._setup_consent = False
-        self._setup_declined = False
-        self._setup_two_steps = False  # GGUF 與 whisper 都缺 → 進度文案帶「步驟 k/2」
         self._title_state: tuple[int, int, int] | None = None  # 標題節流：(第幾件, 總數, 百分比)
+        # 健康檢查／首次設定／模型下載的狀態與 worker 生命週期（見 model_setup 模組）
+        self._setup = ModelSetupController(self)
 
         # ---- 資料模型與 worker ----
         self._model = JobQueueModel(self)
@@ -132,15 +106,15 @@ class MainWindow(QMainWindow):
 
         # 首次設定卡片：只在模型下載進行/失敗時顯示
         self._setup_card = SetupCard(central)
-        self._setup_card.retryRequested.connect(self._retry_setup_download)
+        self._setup_card.retryRequested.connect(self._setup.retry_download)
         self._setup_card.hide()
         main_col.addWidget(self._setup_card, 0)
 
         # 中央舞台：首次見面＝歡迎頁；空佇列＝拖放區撐滿；
         # 有活動工作＝環形進度；全部結束＝收尾
         self._welcome_stage = scenes.WelcomeStage(central)
-        self._welcome_stage.startRequested.connect(self._on_setup_start)
-        self._welcome_stage.laterRequested.connect(self._on_setup_later)
+        self._welcome_stage.startRequested.connect(self._setup.on_setup_start)
+        self._welcome_stage.laterRequested.connect(self._setup.on_setup_later)
         self._welcome_stage.hide()
         main_col.addWidget(self._welcome_stage, 1)
 
@@ -226,7 +200,7 @@ class MainWindow(QMainWindow):
         # 下載必須等使用者按「下載並開始使用」明確同意才開始
         self._update_scene()
         self._update_clear_button()
-        self._start_health_check()
+        self._setup.start_health_check()
         # 上次關窗時暫停的工作：自動續跑（關窗＝暫停，不是毀滅）
         self._restore_pending_jobs()
 
@@ -375,7 +349,7 @@ class MainWindow(QMainWindow):
             # 引擎/whisper 模型變了的話歡迎頁的顯示條件也要重算
             self._engine_settings = settings_dialog.load_engine_settings()
             self._update_scene()
-            self._start_health_check()
+            self._setup.start_health_check()
 
     # ---- 佇列變動 → UI 同步 ----
 
@@ -417,8 +391,8 @@ class MainWindow(QMainWindow):
             self._update_sidebar(items)
             if (
                 self._needs_first_run_setup()
-                and not self._setup_consent
-                and not self._setup_declined
+                and not self._setup.consent
+                and not self._setup.declined
             ):
                 self._refresh_welcome_requirements()
                 self._drop_zone.hide()
@@ -744,287 +718,30 @@ class MainWindow(QMainWindow):
         if item is not None and not already_cancelled:
             self._announce(f"{item.job.video_path.name} 已取消")
 
-    # ---- 首次設定：歡迎頁同意 → GGUF + whisper 合併下載 ----
-
-    def _on_setup_start(self) -> None:
-        """歡迎頁「下載並開始使用」：這是模型下載唯一的同意入口。"""
-        self._setup_consent = True
-        gguf_missing = not model_store.has_gguf(self._engine_settings.embedded_filename)
-        whisper_missing = not asr.is_whisper_cached(self._engine_settings.whisper_model)
-        self._setup_two_steps = gguf_missing and whisper_missing
-        self._close_health_infobar()
-        self._update_scene()  # 歡迎頁 → 拖放區（下載期間可以先排隊）
-        if gguf_missing:
-            self._maybe_download_gguf()
-        elif whisper_missing:
-            self._start_whisper_download()
-
-    def _on_setup_later(self) -> None:
-        """歡迎頁「稍後再說」：回到空狀態；引擎未就緒改由 banner 承載
-        （附「下載模型」入口，之後隨時可以開始）。"""
-        self._setup_declined = True
-        self._update_scene()
-        if self._last_health_ok is False:
-            self._close_health_infobar()
-            self._show_health_infobar(self._last_health_message)
-
-    def _retry_setup_download(self) -> None:
-        """下載失敗後的重試入口（卡片與 banner 共用）：依缺哪個模型續跑。"""
-        self._setup_consent = True
-        self._close_health_infobar()
-        self._last_health_ok = None  # 下次健康結果重新評估是否要彈
-        if not model_store.has_gguf(self._engine_settings.embedded_filename):
-            self._gguf_attempted.discard(
-                (self._engine_settings.embedded_repo, self._engine_settings.embedded_filename)
-            )
-            self._maybe_download_gguf()
-        elif not asr.is_whisper_cached(self._engine_settings.whisper_model):
-            self._whisper_attempted.discard(self._engine_settings.whisper_model)
-            self._start_whisper_download()
-
-    # ---- 引擎健康檢查（背景 thread，不阻擋加入佇列）----
+    # ---- 模型準備（健檢／首次設定／下載，邏輯在 model_setup.ModelSetupController）----
 
     def _on_lang_changed(self, *_args) -> None:  # noqa: ANN002
         self._save_settings()
         self._update_scene()  # 歡迎頁與否取決於語言（中文直通不需模型）
         if self._current_lang() == "zh":
-            self._close_health_infobar()  # 中文直通用不到引擎，收掉警示
-        elif self._last_health_ok is False:
+            self._setup.close_infobar()  # 中文直通用不到引擎，收掉警示
+        elif self._setup.last_health_ok is False:
             # 切到需要翻譯的語言：引擎未就緒的話補跑健康檢查
-            self._start_health_check()
+            self._setup.start_health_check()
 
-    def _start_health_check(self) -> None:
-        self._health_token += 1
-        token = self._health_token
-        engine_name = self._current_engine()
-        label = dict(ENGINE_OPTIONS).get(engine_name, engine_name)
-        self._health_label.setText(f"檢查引擎「{label}」狀態…")
-        self._set_engine_dot("checking", f"檢查引擎「{label}」狀態…")
+    @property
+    def _setup_two_steps(self) -> bool:
+        """測試觸點：首次設定是否為「步驟 k/2」的雙模型敘事。"""
+        return self._setup.two_steps
 
-        checker = HealthCheckWorker(engine_name, self._engine_settings, self)
-        checker.result.connect(lambda ok, msg, t=token, name=label: self._on_health_result(t, name, ok, msg))
-        checker.finished.connect(lambda c=checker: self._cleanup_health_worker(c))
-        self._health_workers.append(checker)
-        checker.start()
+    @property
+    def _last_health_ok(self) -> bool | None:
+        """測試觸點：最近一次引擎健康結果。"""
+        return self._setup.last_health_ok
 
-    def _on_health_result(self, token: int, engine_label: str, ok: bool, message: str) -> None:
-        if token != self._health_token:
-            return  # 過期結果（使用者已切換引擎）
-        # header 只放簡短結論（就緒訊息去掉括號細節；異常細節走 banner），
-        # 完整訊息在色點 tooltip
-        display = message.split("（", 1)[0] if ok else "引擎未就緒"
-        self._health_label.setText(display)
-        self._set_engine_dot("ok" if ok else "error", f"{engine_label}：{message}")
-        self._last_health_message = message
-        self._update_health_infobar(ok, message)
-        # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型；
-        # 內置模型下載必須經使用者同意（歡迎頁/banner 的下載按鈕）
-        if not ok and self._current_lang() != "zh":
-            if self._current_engine() == "local":
-                self._maybe_auto_pull()
-            elif self._current_engine() == "embedded" and self._setup_consent:
-                self._maybe_download_gguf()
-
-    # ---- 引擎未就緒橫幅（嵌在版面最上方，不飄浮）----
-
-    def _update_health_infobar(self, ok: bool, message: str) -> None:
-        """異常時顯示常駐橫幅，恢復時關掉；同一狀態不重複彈。"""
-        if ok == self._last_health_ok:
-            return
-        self._last_health_ok = ok
-        self._close_health_infobar()
-        if not ok:
-            self._show_health_infobar(message)
-
-    def _show_health_infobar(self, message: str, *, retry_download: bool = False) -> None:
-        """顯示「翻譯引擎未就緒」橫幅；retry_download 時附「重試下載」按鈕。
-
-        歡迎頁或下載卡片在場時它們就是主要訊息，不再疊加警示；
-        中文直通用不到引擎，也不彈（修「四重訊息互相矛盾」）。
-        """
-        if (
-            not self._welcome_stage.isHidden()
-            or not self._setup_card.isHidden()
-            or self._current_lang() == "zh"
-        ):
-            return
-        banner = widgets.InlineBanner(f"翻譯引擎未就緒——{message}", self.centralWidget())
-        if retry_download:
-            banner.add_action("重試下載", self._retry_setup_download)
-        elif self._current_engine() == "embedded" and not self._setup_consent:
-            # 「稍後再說」之後隨時可以從這裡開始下載
-            banner.add_action("下載模型", self._on_setup_start)
-        # 使用者手動關掉：移除橫幅並清 reference
-        banner.closed.connect(self._on_health_infobar_closed)
-        self._root_layout.insertWidget(0, banner)
-        self._health_infobar = banner
-
-    def _on_health_infobar_closed(self) -> None:
-        banner = self.sender()
-        if self._health_infobar is banner:
-            self._health_infobar = None
-        if isinstance(banner, QWidget):
-            self._root_layout.removeWidget(banner)
-            banner.deleteLater()
-
-    def _close_health_infobar(self) -> None:
-        banner, self._health_infobar = self._health_infobar, None
-        if banner is not None:
-            self._root_layout.removeWidget(banner)
-            banner.deleteLater()
-
-    # ---- Ollama 自動下載模型 ----
-
-    def _maybe_auto_pull(self) -> None:
-        key = (self._engine_settings.local_base_url, self._engine_settings.local_model)
-        if self._pull_worker is not None or key in self._pull_attempted:
-            return
-        self._pull_attempted.add(key)
-        worker = ModelPullWorker(self._engine_settings, self)
-        worker.progress.connect(self._on_pull_progress)
-        worker.done.connect(self._on_pull_done)
-        worker.finished.connect(lambda w=worker: self._cleanup_pull_worker(w))
-        self._pull_worker = worker
-        worker.start()
-
-    def _on_pull_progress(self, text: str) -> None:
-        # 下載中使用者可能切去別的引擎，別蓋掉那邊的健康訊息；
-        # header 只放短句，完整進度在色點 tooltip
-        if self._current_engine() == "local":
-            self._health_label.setText("正在下載模型…")
-            self._engine_dot.setToolTip(text)
-
-    def _on_pull_done(self, pulled: bool, message: str) -> None:
-        if pulled:
-            self._start_health_check()  # 重新檢查 → 顯示「本地引擎就緒」
-        elif message and self._current_engine() == "local":
-            self._health_label.setText("模型下載失敗")
-            self._engine_dot.setToolTip(message)
-        # pulled=False 且 message 為空＝不適用（非 Ollama／已有模型／取消），保留原訊息
-
-    def _cleanup_pull_worker(self, worker: ModelPullWorker) -> None:
-        if self._pull_worker is worker:
-            self._pull_worker = None
-        # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
-        worker.wait(3000)
-
-    # ---- 內置引擎自動下載 GGUF 模型 ----
-
-    def _maybe_download_gguf(self) -> None:
-        key = (self._engine_settings.embedded_repo, self._engine_settings.embedded_filename)
-        if self._gguf_worker is not None or key in self._gguf_attempted:
-            return
-        self._gguf_attempted.add(key)
-        # 模型真的缺才顯示首次設定卡片（健康檢查失敗可能另有原因）
-        if not model_store.has_gguf(self._engine_settings.embedded_filename):
-            prefix = "步驟 1/2：" if self._setup_two_steps else ""
-            self._setup_card.show_progress(
-                f"{prefix}準備下載 {self._engine_settings.embedded_filename}…"
-            )
-            self._setup_card.show()
-        worker = GgufDownloadWorker(self._engine_settings, self)
-        worker.progress.connect(self._on_gguf_progress)
-        worker.done.connect(self._on_gguf_done)
-        worker.finished.connect(lambda w=worker: self._cleanup_gguf_worker(w))
-        self._gguf_worker = worker
-        worker.start()
-
-    def _on_gguf_progress(self, percent: int, text: str) -> None:
-        # 首次設定卡片吃同一份進度（結構化百分比）；header 只放短句
-        prefix = "步驟 1/2：" if self._setup_two_steps else ""
-        self._setup_card.show_progress(f"{prefix}{text}", percent)
-        if self._current_engine() == "embedded":
-            self._health_label.setText("正在下載翻譯模型…")
-            self._engine_dot.setToolTip(text)
-
-    def _on_gguf_done(self, downloaded: bool, message: str) -> None:
-        if downloaded:
-            self._start_health_check()  # 重新檢查 → 顯示「內置引擎就緒」
-            # 合併下載敘事：翻譯模型完成後接著語音辨識模型（步驟 2/2）
-            if not asr.is_whisper_cached(self._engine_settings.whisper_model):
-                self._start_whisper_download()
-            else:
-                self._setup_card.hide()
-                self._notify(
-                    "模型準備完成", "可以開始翻譯影片了",
-                    QSystemTrayIcon.MessageIcon.Information,
-                )
-                self._announce("模型準備完成，可以開始翻譯影片了")
-        elif message:
-            # 下載失敗：卡片顯示錯誤與「重試」；InfoBar 帶「重試下載」入口。
-            # 下載動輒數十分鐘，使用者多半已走開——補系統通知與 VoiceOver 播報
-            self._setup_card.show_failure(message)
-            self._notify("模型下載失敗", message, QSystemTrayIcon.MessageIcon.Critical)
-            self._announce(f"模型下載失敗：{message}")
-            if self._current_engine() == "embedded":
-                self._health_label.setText("模型下載失敗")
-                self._close_health_infobar()
-                self._last_health_ok = False
-                self._show_health_infobar(message, retry_download=True)
-        else:
-            # 不適用（已有模型／取消）：保留原訊息，卡片也不用留著
-            self._setup_card.hide()
-
-    def _cleanup_gguf_worker(self, worker: GgufDownloadWorker) -> None:
-        if self._gguf_worker is worker:
-            self._gguf_worker = None
-        # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
-        worker.wait(3000)
-
-    # ---- 語音辨識模型預下載（首次設定步驟 2）----
-
-    def _start_whisper_download(self) -> None:
-        model_name = self._engine_settings.whisper_model
-        if self._whisper_worker is not None or model_name in self._whisper_attempted:
-            return
-        self._whisper_attempted.add(model_name)
-        prefix = "步驟 2/2：" if self._setup_two_steps else ""
-        self._setup_card.show_progress(f"{prefix}準備下載語音辨識模型 {model_name}…")
-        self._setup_card.show()
-        worker = WhisperDownloadWorker(self._engine_settings, self)
-        worker.progress.connect(self._on_whisper_progress)
-        worker.done.connect(self._on_whisper_done)
-        worker.finished.connect(lambda w=worker: self._cleanup_whisper_worker(w))
-        self._whisper_worker = worker
-        worker.start()
-
-    def _on_whisper_progress(self, percent: int, text: str) -> None:
-        prefix = "步驟 2/2：" if self._setup_two_steps else ""
-        self._setup_card.show_progress(f"{prefix}{text}", percent)
-        if self._current_engine() == "embedded":
-            self._health_label.setText("正在下載語音辨識模型…")
-            self._engine_dot.setToolTip(text)
-
-    def _on_whisper_done(self, downloaded: bool, message: str) -> None:
-        if downloaded:
-            self._setup_card.hide()
-            self._start_health_check()  # header 短句還原成引擎就緒
-            self._notify(
-                "模型準備完成", "可以開始翻譯影片了",
-                QSystemTrayIcon.MessageIcon.Information,
-            )
-            self._announce("模型準備完成，可以開始翻譯影片了")
-        elif message:
-            # 失敗：卡片顯示錯誤與「重試」；下載常發生在使用者走開時，補通知
-            self._setup_card.show_failure(message)
-            self._notify("模型下載失敗", message, QSystemTrayIcon.MessageIcon.Critical)
-            self._announce(f"模型下載失敗：{message}")
-        else:
-            self._setup_card.hide()  # 不適用（已有快取／取消）
-
-    def _cleanup_whisper_worker(self, worker: WhisperDownloadWorker) -> None:
-        if self._whisper_worker is worker:
-            self._whisper_worker = None
-        worker.wait(3000)
-
-    def _cleanup_health_worker(self, checker: HealthCheckWorker) -> None:
-        if checker in self._health_workers:
-            self._health_workers.remove(checker)
-        # finished 發出時 thread 可能尚未完全退出，先 wait 到真正結束。
-        # 注意：不可 deleteLater——即使 thread 已結束、甚至先 setParent(None)
-        # 脫鉤，殘留的 DeferredDelete 事件仍會造成懸掛刪除 access violation
-        # （實測兩種寫法都會炸）；checker 以視窗為 parent，交由父物件銷毀。
-        checker.wait(3000)
+    @_last_health_ok.setter
+    def _last_health_ok(self, value: bool | None) -> None:
+        self._setup.last_health_ok = value
 
     # ---- 關閉 ----
 
@@ -1068,24 +785,17 @@ class MainWindow(QMainWindow):
         self._tray.hide()
         # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
-        self._health_token += 1
+        self._setup.invalidate_pending_results()
         # 1) 先通知所有背景執行緒停止（取消旗標／停止迴圈），再一起等
         self._worker.stop()
-        for downloader in (self._pull_worker, self._gguf_worker, self._whisper_worker):
-            if downloader is not None:
-                downloader.cancel()
+        self._setup.cancel_downloads()
         # 2) 邊處理事件邊等執行緒退出。whisper 模型載入／GPU 初始化本身
         #    無法中斷（可達十數秒），在 GUI 執行緒同步 wait() 超過 5 秒
         #    Windows 就顯示「沒有回應」，使用者強制結束反而觸發想避免的
         #    0xC0000409。改在此 pump event loop：UI 保持回應、進度與最終
         #    狀態照常送達 model；30 秒仍未退出才放棄等待（風險同舊行為）。
         self.setEnabled(False)  # 收尾期間擋掉一切互動
-        threads = [self._worker, *self._health_workers]
-        threads += [
-            w
-            for w in (self._pull_worker, self._gguf_worker, self._whisper_worker)
-            if w is not None
-        ]
+        threads = [self._worker, *self._setup.live_threads()]
         deadline = time.monotonic() + 30.0
         while any(t.isRunning() for t in threads) and time.monotonic() < deadline:
             QApplication.processEvents()
@@ -1094,22 +804,14 @@ class MainWindow(QMainWindow):
                     break  # 有執行緒剛退出 → 立刻回頭重驗全部
         # 3) 執行緒都停了（或逾時放棄）才斷線：先前殘留的 queued signal
         #    已在上方 pump 時送達，不會打到銷毀後的視窗
-        _disconnect_all(
+        disconnect_all(
             self._worker.jobStarted,
             self._worker.progress,
             self._worker.jobFinished,
             self._worker.jobFailed,
             self._worker.jobCancelled,
         )
-        for checker in list(self._health_workers):
-            _disconnect_all(checker.result, checker.finished)
-        self._health_workers.clear()
-        for downloader in (self._pull_worker, self._gguf_worker, self._whisper_worker):
-            if downloader is not None:
-                _disconnect_all(downloader.progress, downloader.done, downloader.finished)
-        self._pull_worker = None
-        self._gguf_worker = None
-        self._whisper_worker = None
+        self._setup.disconnect_and_clear()
         # 4) 依「最終」狀態寫入待續跑佇列：收尾期間完成的不再存（done），
         #    被關窗中斷的（cancelled/仍 running）與排隊中的照存，下次自動繼續
         queue_store.save_pending(
