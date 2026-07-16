@@ -66,34 +66,71 @@ def humanize_error(exc: Exception) -> str:
     return f"處理失敗：{message}"
 
 
-class _SleepInhibitor:
-    """處理工作期間阻止 macOS 進入閒置睡眠（caffeinate -i）。
+# Win32 SetThreadExecutionState 旗標
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
 
-    - 僅 darwin 有效，其他平台一律 no-op
+
+def _set_execution_state(flags: int) -> bool:
+    """呼叫 Win32 SetThreadExecutionState；失敗回 False（測試可 monkeypatch）。"""
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    except (OSError, AttributeError):
+        return False
+
+
+class _SleepInhibitor:
+    """處理工作期間阻止系統進入閒置睡眠（過夜批次是核心情境）。
+
+    - macOS：caffeinate -i 子行程；Windows：SetThreadExecutionState；其他平台 no-op
     - start/stop 冪等：重複呼叫、caffeinate 自己死掉都容忍
-    - caffeinate 不存在或啟動失敗 → 靜默放棄（防休眠是加分項，不能擋工作）
+    - 任何失敗 → 靜默放棄（防休眠是加分項，不能擋工作）
+    - start() 只來自 worker 執行緒（run 迴圈），stop() 可能同時來自 worker
+      與主執行緒（PipelineWorker.stop()），共享狀態以鎖保護
+    - Windows 的執行狀態綁定「呼叫的執行緒」：只在設定它的執行緒上解除，
+      其他執行緒的 stop() 跳過，交給 run 迴圈的 stop 或執行緒結束時系統自動清除
     """
 
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._es_thread_id: int | None = None  # Windows：設定了執行狀態的執行緒
 
     def start(self) -> None:
+        if sys.platform == "win32":
+            with self._lock:
+                if self._es_thread_id is not None:
+                    return  # 已設定 → 冪等 no-op
+                if _set_execution_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED):
+                    self._es_thread_id = threading.get_ident()
+            return
         if sys.platform != "darwin":
             return
-        # 已有活著的 caffeinate → 冪等 no-op；死掉的話重新啟動
-        if self._proc is not None and self._proc.poll() is None:
-            return
-        try:
-            self._proc = subprocess.Popen(
-                ["caffeinate", "-i"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            self._proc = None
+        with self._lock:
+            # 已有活著的 caffeinate → 冪等 no-op；死掉的話重新啟動
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            try:
+                self._proc = subprocess.Popen(
+                    ["caffeinate", "-i"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                self._proc = None
 
     def stop(self) -> None:
-        proc, self._proc = self._proc, None
+        if sys.platform == "win32":
+            with self._lock:
+                if self._es_thread_id != threading.get_ident():
+                    return  # 非設定者的執行緒解除不了（見類別 docstring）
+                self._es_thread_id = None
+            _set_execution_state(_ES_CONTINUOUS)
+            return
+        with self._lock:
+            proc, self._proc = self._proc, None
         if proc is None:
             return
         try:
@@ -127,25 +164,32 @@ class PipelineWorker(QThread):
         self._lock = threading.Lock()
         self._cancel_requested = False
         self._cancelled_ids: set[int] = set()
+        self._current_job_id: int | None = None  # 受 _lock 保護
         self._sleep_inhibitor = _SleepInhibitor()
 
     def enqueue(self, job_id: int, job: Job, settings: EngineSettings) -> None:
         self._queue.put(_QueuedJob(job_id=job_id, job=job, settings=settings))
 
-    def remove_queued(self, job_id: int) -> None:
-        """標記某個排隊中的工作為已移除；dequeue 時會略過並 emit jobCancelled。"""
-        with self._lock:
-            self._cancelled_ids.add(job_id)
+    def request_cancel(self, job_id: int) -> None:
+        """取消指定工作：正在處理 → 設取消旗標；尚未 dequeue → 標記略過。
 
-    def request_cancel_current(self) -> None:
-        """設定取消旗標；pipeline 會在檢查點丟出 JobCancelled。"""
+        以 job_id 比對消除兩類競態：
+        - UI 對「目前工作」按取消時 worker 恰好換到下一支 → 不會誤取消下一支
+        - UI 依過期狀態把「排隊中」標略過、但 worker 已開始跑它 → 改設旗標中止
+        （dequeue 時會 discard 略過集合的 id；已結束工作的 id 進不了集合的
+        清理路徑，但那只發生在極小的競態窗，累積可忽略）
+        """
         with self._lock:
-            self._cancel_requested = True
+            if job_id == self._current_job_id:
+                self._cancel_requested = True
+            else:
+                self._cancelled_ids.add(job_id)
 
     def stop(self) -> None:
-        """停止 worker 迴圈（並取消目前工作、解除防休眠）。"""
+        """停止 worker 迴圈（並中止目前工作——不論是哪支——解除防休眠）。"""
         self._running = False
-        self.request_cancel_current()
+        with self._lock:
+            self._cancel_requested = True
         self._sleep_inhibitor.stop()
 
     # ---- 內部 ----
@@ -164,16 +208,19 @@ class PipelineWorker(QThread):
                 self._sleep_inhibitor.stop()
                 continue
 
-            # 已被移除的排隊工作：略過（id 用過即丟，避免集合無限成長）
+            # 已被移除的排隊工作：略過（id 用過即丟，避免集合無限成長）。
+            # 「重設旗標＋登記目前工作」與略過判斷在同一鎖內完成：
+            # request_cancel 看到的 current_job_id 永遠與旗標語意一致
             with self._lock:
                 skip = item.job_id in self._cancelled_ids
                 self._cancelled_ids.discard(item.job_id)
+                if not skip:
+                    self._cancel_requested = False
+                    self._current_job_id = item.job_id
             if skip:
                 self.jobCancelled.emit(item.job_id)
                 continue
 
-            with self._lock:
-                self._cancel_requested = False
             job_id = item.job_id
             # 處理工作期間阻止系統休眠（darwin 限定，其他平台 no-op）
             self._sleep_inhibitor.start()
@@ -196,6 +243,9 @@ class PipelineWorker(QThread):
                 self.jobFailed.emit(job_id, humanize_error(exc))
             else:
                 self.jobFinished.emit(job_id, str(output))
+            finally:
+                with self._lock:
+                    self._current_job_id = None
 
         # 迴圈結束（stop()）：確保 caffeinate 一定被收掉
         self._sleep_inhibitor.stop()

@@ -151,6 +151,52 @@ def test_sleep_inhibitor_tolerates_popen_failure(monkeypatch) -> None:
     assert inhibitor._proc is None
 
 
+def test_sleep_inhibitor_windows_sets_and_clears_execution_state(monkeypatch) -> None:
+    """Windows：start 設定 ES_SYSTEM_REQUIRED、stop（同執行緒）解除，皆冪等。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.sys, "platform", "win32")
+    calls: list[int] = []
+    monkeypatch.setattr(
+        worker_mod, "_set_execution_state", lambda flags: (calls.append(flags), True)[1]
+    )
+
+    inhibitor = _SleepInhibitor()
+    inhibitor.start()
+    inhibitor.start()  # 冪等：不重複呼叫 API
+    assert calls == [worker_mod._ES_CONTINUOUS | worker_mod._ES_SYSTEM_REQUIRED]
+    inhibitor.stop()
+    inhibitor.stop()  # 冪等
+    assert calls == [
+        worker_mod._ES_CONTINUOUS | worker_mod._ES_SYSTEM_REQUIRED,
+        worker_mod._ES_CONTINUOUS,
+    ]
+    assert inhibitor._es_thread_id is None
+
+
+def test_sleep_inhibitor_windows_stop_from_other_thread_is_noop(monkeypatch) -> None:
+    """Windows 執行狀態綁定執行緒：別的執行緒 stop() 不得呼叫解除 API。"""
+    import threading
+
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.sys, "platform", "win32")
+    calls: list[int] = []
+    monkeypatch.setattr(
+        worker_mod, "_set_execution_state", lambda flags: (calls.append(flags), True)[1]
+    )
+
+    inhibitor = _SleepInhibitor()
+    worker_thread = threading.Thread(target=inhibitor.start)
+    worker_thread.start()
+    worker_thread.join()
+    assert len(calls) == 1
+
+    inhibitor.stop()  # 主執行緒：非設定者 → no-op，交給 worker 收尾
+    assert len(calls) == 1
+    assert inhibitor._es_thread_id is not None
+
+
 def test_sleep_inhibitor_restarts_dead_process(monkeypatch) -> None:
     """caffeinate 自己死掉 → 下次 start 重新啟動。"""
     from video_translate.app import worker as worker_mod
