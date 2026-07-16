@@ -137,6 +137,59 @@ def test_burn_reports_progress_from_out_time_us(monkeypatch, tmp_path):
     assert calls == [("burn", 1, 10, ""), ("burn", 10, 10, "")]
 
 
+def test_burn_cancel_terminates_and_removes_partial_output(monkeypatch, tmp_path):
+    """燒錄途中取消：terminate ffmpeg、刪半成品、丟 JobCancelled。"""
+    from video_translate.core.types import JobCancelled
+
+    terminated: list[bool] = []
+    monkeypatch.setattr(burn, "find_burn_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(burn, "_probe_duration", lambda _: 10.0)
+
+    out = tmp_path / "out.mp4"
+    out.write_bytes(b"partial")  # 模擬 ffmpeg 已寫出的半成品
+
+    def fake_popen(cmd, **kwargs):
+        return SimpleNamespace(
+            stdout=io.StringIO("out_time_us=1500000\nout_time_us=3000000\n"),
+            stderr=io.StringIO(""),
+            wait=lambda: 255,
+            terminate=lambda: terminated.append(True),
+        )
+
+    monkeypatch.setattr(burn.subprocess, "Popen", fake_popen)
+
+    cancel_flags = iter([False, True])  # 第一個進度事件不取消、第二個取消
+    with pytest.raises(JobCancelled):
+        burn_subtitles(
+            tmp_path / "movie.mp4",
+            tmp_path / "movie.zh-TW.srt",
+            out,
+            should_cancel=lambda: next(cancel_flags),
+        )
+    assert terminated == [True]
+    assert not out.exists()
+
+
+def test_burn_drains_large_stderr_without_deadlock(monkeypatch, tmp_path):
+    """stderr 大量輸出時要能邊跑邊消化（迴歸：等 stdout EOF 才讀會死鎖）。"""
+    monkeypatch.setattr(burn, "find_burn_ffmpeg", lambda: "/fake/ffmpeg")
+    monkeypatch.setattr(burn, "_probe_duration", lambda _: 10.0)
+
+    noise = "".join(f"warning line {i}\n" for i in range(1000)) + "final error\n"
+
+    def fake_popen(cmd, **kwargs):
+        return SimpleNamespace(
+            stdout=io.StringIO("progress=end\n"),
+            stderr=io.StringIO(noise),
+            wait=lambda: 1,
+        )
+
+    monkeypatch.setattr(burn.subprocess, "Popen", fake_popen)
+    # 只保留 stderr 尾段：報錯訊息含最後一行、不含最早的行
+    with pytest.raises(RuntimeError, match="final error"):
+        burn_subtitles(tmp_path / "a.mp4", tmp_path / "a.srt", tmp_path / "o.mp4")
+
+
 def test_burn_raises_on_ffmpeg_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(burn, "find_burn_ffmpeg", lambda: "/fake/ffmpeg")
     monkeypatch.setattr(burn, "_probe_duration", lambda _: 10.0)
