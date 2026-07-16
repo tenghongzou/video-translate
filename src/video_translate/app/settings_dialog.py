@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import keyring
@@ -29,6 +30,8 @@ SETTINGS_ORG = "VideoTranslate"
 SETTINGS_APP = "VideoTranslate"
 KEYRING_SERVICE = "VideoTranslate"
 KEYRING_API_KEY_NAME = "claude_api_key"
+
+_logger = logging.getLogger(__name__)
 
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v3"]
 CLAUDE_CLI_MODELS = ["haiku", "sonnet", "opus"]
@@ -73,6 +76,7 @@ def _read_api_key() -> tuple[str | None, bool]:
     try:
         return keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME), True
     except Exception:  # noqa: BLE001
+        _logger.warning("系統金鑰圈讀取失敗", exc_info=True)
         return None, False
 
 
@@ -89,6 +93,7 @@ def _write_api_key(key: str) -> bool:
                 keyring.delete_password(KEYRING_SERVICE, KEYRING_API_KEY_NAME)
         return True
     except Exception:  # noqa: BLE001
+        _logger.warning("系統金鑰圈寫入失敗", exc_info=True)
         return False
 
 
@@ -216,10 +221,33 @@ class SettingsDialog(QDialog):
         form.addRow("術語表：", glossary_row)
         form.addRow("", self._hint("固定譯法的詞彙表（人名、專有名詞），選填。", page))
 
+        # 辨識快取：逐字稿明文留存在快取目錄（重試免重付辨識成本），
+        # 處理私密影片的使用者需要明確的清除出口
+        self._clear_cache_button = QPushButton("清除辨識快取", page)
+        self._clear_cache_button.setAccessibleName("清除語音辨識快取")
+        self._clear_cache_button.clicked.connect(self._clear_asr_cache)
+        form.addRow("辨識快取：", self._clear_cache_button)
+        self._cache_hint = self._hint(
+            "辨識結果（逐字稿）會暫存於本機，翻譯失敗重試時免重新辨識。", page
+        )
+        form.addRow("", self._cache_hint)
+
         theme.ensure_keyboard_focus(
-            self._whisper_combo, self._format_combo, browse_button, clear_button
+            self._whisper_combo,
+            self._format_combo,
+            browse_button,
+            clear_button,
+            self._clear_cache_button,
         )
         return page
+
+    def _clear_asr_cache(self) -> None:
+        from video_translate.core import asr_cache
+
+        removed = asr_cache.clear()
+        self._cache_hint.setText(
+            f"已清除 {removed} 份辨識快取。" if removed else "沒有可清除的辨識快取。"
+        )
 
     def _build_engine_tab(self) -> QWidget:
         page = QWidget(self)

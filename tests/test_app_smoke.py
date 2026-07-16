@@ -160,6 +160,23 @@ def test_keyring_read_failure_does_not_delete_key(
     assert fake_keyring.store[(KEYRING_SERVICE, KEYRING_API_KEY_NAME)] == "sk-original"
 
 
+def test_clear_asr_cache_button(qapp, temp_settings, fake_keyring, tmp_path, monkeypatch) -> None:
+    """一般分頁的「清除辨識快取」按鈕：清掉快取檔並回報數量。"""
+    from video_translate.app.settings_dialog import SettingsDialog
+    from video_translate.core import asr_cache
+
+    cache = tmp_path / "asr"
+    cache.mkdir()
+    (cache / "x.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(asr_cache, "cache_dir", lambda: cache)
+
+    dialog = SettingsDialog()
+    dialog._clear_cache_button.click()
+    qapp.processEvents()
+    assert not list(cache.glob("*.json"))
+    assert "已清除 1 份" in dialog._cache_hint.text()
+
+
 def test_clearing_api_key_still_deletes(qapp, temp_settings, fake_keyring) -> None:
     """讀取正常時清空欄位＝真的要刪除，行為不變。"""
     from video_translate.app.settings_dialog import (

@@ -82,6 +82,26 @@ def save(
         pass
 
 
+def clear() -> int:
+    """清空全部辨識快取，回傳刪除的檔案數。
+
+    逐字稿以明文留存於快取目錄（重試免重付辨識成本的代價），
+    處理私密影片的使用者需要一個明確的清除出口。
+    """
+    removed = 0
+    try:
+        entries = list(cache_dir().glob("*.json"))
+    except OSError:
+        return 0
+    for path in entries:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _prune() -> None:
     """只留最近使用的 _MAX_ENTRIES 份（以 mtime 排序）。"""
     entries = sorted(
