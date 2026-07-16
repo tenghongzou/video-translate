@@ -61,8 +61,48 @@ def test_translate_forces_utf8_decoding(monkeypatch):
         captured.update(kwargs)
         return FakeResult()
 
+    monkeypatch.setattr(claude_cli.shutil, "which", lambda _: "C:/fake/claude.cmd")
     monkeypatch.setattr(claude_cli.subprocess, "run", fake_run)
     engine = ClaudeCliEngine(EngineSettings())
     assert engine.translate_chunk(["hello"], source_lang="en") == ["你好"]
     assert captured["encoding"] == "utf-8"
     assert captured["errors"] == "replace"
+
+
+def test_translate_uses_resolved_path_and_stdin(monkeypatch):
+    """執行必須用 which 的完整路徑（Windows .cmd shim），prompt 走 stdin 不進 argv。"""
+    from video_translate.core.translator import claude_cli
+
+    captured: dict = {}
+
+    class FakeResult:
+        returncode = 0
+        stdout = "1. 你好\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return FakeResult()
+
+    monkeypatch.setattr(claude_cli.shutil, "which", lambda _: "C:/fake/claude.cmd")
+    monkeypatch.setattr(claude_cli.subprocess, "run", fake_run)
+    engine = ClaudeCliEngine(EngineSettings())
+    engine.translate_chunk(["hello"], source_lang="en")
+
+    assert captured["cmd"][0] == "C:/fake/claude.cmd"
+    assert "hello" not in captured["cmd"]  # prompt 不得出現在命令列
+    assert "hello" in captured["input"]  # 而是由 stdin 傳入
+
+
+def test_translate_raises_when_cli_missing(monkeypatch):
+    """which 找不到 claude 時要給人話錯誤，不能讓 FileNotFoundError 裸奔。"""
+    import pytest
+
+    from video_translate.core.translator import claude_cli
+    from video_translate.core.translator.base import TranslationError
+
+    monkeypatch.setattr(claude_cli.shutil, "which", lambda _: None)
+    engine = ClaudeCliEngine(EngineSettings())
+    with pytest.raises(TranslationError, match="找不到 claude CLI"):
+        engine.translate_chunk(["hello"], source_lang="en")

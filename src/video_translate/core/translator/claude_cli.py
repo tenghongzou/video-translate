@@ -60,9 +60,17 @@ class ClaudeCliEngine(TranslationEngine):
         glossary: dict[str, str] | None = None,
     ) -> list[str]:
         prompt = build_prompt(lines, source_lang, context, glossary)
+        # Windows 上 npm 裝的是 claude.cmd shim：which 找得到，但 CreateProcess
+        # 不替裸名解析 .cmd，必須以完整路徑執行，否則健檢通過、執行卻報找不到
+        cli = shutil.which("claude")
+        if cli is None:
+            raise TranslationError("找不到 claude CLI，請先安裝 Claude Code 或改用其他引擎")
         try:
             result = subprocess.run(
-                ["claude", "-p", "--model", self._model, prompt],
+                [cli, "-p", "--model", self._model],
+                # prompt 走 stdin：字幕文字屬半不可信輸入，不能進 .cmd 的參數解析；
+                # 也避開行程列表曝露與 Windows 32KB 命令列上限
+                input=prompt,
                 capture_output=True,
                 text=True,
                 # Windows 預設 locale 編碼（如 cp950）解不了 CLI 的 UTF-8 輸出
