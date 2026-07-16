@@ -184,6 +184,139 @@ class TestDownload:
         assert calls == [None, "bytes=1000-"]
 
 
+class TestIntegrity:
+    """rename 前的大小驗證、416 自救、If-Range 續傳。"""
+
+    def test_short_body_resumes_until_complete(self, _tmp_gguf_dir):
+        """回應「正常結束」但少於 Content-Length（chunked/代理提早關閉）
+        → 不得 rename，改從斷點續傳到補齊為止。"""
+
+        class _ShortStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield _BODY[:1000]  # 宣告全長卻只給 1000 bytes
+
+        calls: list[str | None] = []
+
+        class _Transport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                calls.append(request.headers.get("Range"))
+                if len(calls) == 1:
+                    return httpx.Response(
+                        200,
+                        stream=_ShortStream(),
+                        headers={"Content-Length": str(len(_BODY))},
+                    )
+                rest = _BODY[1000:]
+                return httpx.Response(
+                    206, content=rest, headers={"Content-Length": str(len(rest))}
+                )
+
+        path = model_store.download_gguf(_REPO, _FILE, transport=_Transport())
+        assert path.read_bytes() == _BODY
+        assert calls == [None, "bytes=1000-"]
+
+    def test_persistent_short_body_raises(self, monkeypatch):
+        """大小永遠補不齊（每次續傳都拿到 0 bytes）→ 最終報大小不符。"""
+        monkeypatch.setattr(model_store, "_MAX_STALLED_RETRIES", 1)
+        monkeypatch.setattr(model_store.time, "sleep", lambda s: None)
+
+        class _EmptyStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b""
+
+        class _Transport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                status = 206 if "Range" in request.headers else 200
+                return httpx.Response(
+                    status,
+                    stream=_EmptyStream(),
+                    headers={"Content-Length": str(len(_BODY))},
+                )
+
+        with pytest.raises(model_store.DownloadError, match="大小不符"):
+            model_store.download_gguf(_REPO, _FILE, transport=_Transport())
+
+    def test_416_with_complete_part_finishes(self, _tmp_gguf_dir):
+        """上次下載完成但 rename 前中斷：續傳收到 416、HEAD 大小相符
+        → 直接把 .part 轉正，不必重下 4.3 GB。"""
+        part = _tmp_gguf_dir / f"{_FILE}.part"
+        part.write_bytes(_BODY)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Content-Length": str(len(_BODY))})
+            return httpx.Response(416)
+
+        path = model_store.download_gguf(_REPO, _FILE, transport=httpx.MockTransport(handler))
+        assert path.read_bytes() == _BODY
+        assert not part.exists()
+
+    def test_416_with_stale_part_restarts(self, _tmp_gguf_dir):
+        """416 但 .part 大小與遠端不符（遠端已變更）→ 砍掉 .part 重頭下載，
+        不再每次重試都 416 永久卡死。"""
+        part = _tmp_gguf_dir / f"{_FILE}.part"
+        part.write_bytes(b"z" * 5000)  # 比遠端檔還大的舊 .part
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"Content-Length": str(len(_BODY))})
+            if "Range" in request.headers:
+                return httpx.Response(416)
+            return httpx.Response(
+                200, content=_BODY, headers={"Content-Length": str(len(_BODY))}
+            )
+
+        path = model_store.download_gguf(_REPO, _FILE, transport=httpx.MockTransport(handler))
+        assert path.read_bytes() == _BODY
+
+    def test_resume_sends_if_range_from_saved_etag(self, _tmp_gguf_dir, monkeypatch):
+        """首次回應的 ETag 要存起來，斷線續傳時帶 If-Range 驗證遠端未變更。"""
+        monkeypatch.setattr(model_store, "_CHUNK_SIZE", 100)
+
+        class _BrokenStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield _BODY[:1000]
+                raise httpx.ReadError("connection reset")
+
+        seen_if_range: list[str | None] = []
+
+        class _Transport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                if "Range" not in request.headers:
+                    return httpx.Response(
+                        200,
+                        stream=_BrokenStream(),
+                        headers={"Content-Length": str(len(_BODY)), "ETag": '"v1"'},
+                    )
+                seen_if_range.append(request.headers.get("If-Range"))
+                rest = _BODY[1000:]
+                return httpx.Response(
+                    206, content=rest, headers={"Content-Length": str(len(rest))}
+                )
+
+        path = model_store.download_gguf(_REPO, _FILE, transport=_Transport())
+        assert path.read_bytes() == _BODY
+        assert seen_if_range == ['"v1"']
+        # 完成後 sidecar 一併清掉
+        assert not (_tmp_gguf_dir / f"{_FILE}.part.etag").exists()
+
+    def test_whisper_file_list_blocks_windows_path_escape(self, _tmp_whisper_dir):
+        """HF API 回應的檔名含反斜線/磁碟機字首 → 不得寫出目標目錄外。"""
+        repo = "Systran/faster-whisper-large-v3"
+        evil = ["..\\..\\evil.bin", "C:\\evil.bin", "a:b.bin"]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == f"/api/models/{repo}":
+                siblings = [{"rfilename": n} for n in ("model.bin", *evil)]
+                return httpx.Response(200, json={"siblings": siblings})
+            return httpx.Response(
+                200, content=b"w", headers={"Content-Length": "1"}
+            )
+
+        names = model_store._list_whisper_files(repo, httpx.MockTransport(handler))
+        assert names == ["model.bin"]
+
+
 class TestConcurrentDownload:
     """檔案鎖串行化：兩方同時 download_gguf 只發生一次實際下載。"""
 

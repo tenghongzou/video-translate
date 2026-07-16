@@ -141,14 +141,35 @@ def _download_locked(
     should_cancel: Callable[[], bool] | None,
     transport: httpx.BaseTransport | None,
 ) -> Path:
-    """實際下載（呼叫端已持有檔案鎖）：斷點續傳直到完成或放棄。"""
+    """實際下載（呼叫端已持有檔案鎖）：斷點續傳直到完成或放棄。
+
+    rename 成正式檔前驗證 .part 大小等於回應宣告的總大小：chunked 回應
+    或代理提早關閉不會觸發 h11 的長度檢查，不驗的話不完整的模型會被
+    當成完成（has_gguf 只驗 size > 0），之後永遠不再重下。
+    """
     stalled = 0
     while True:
         offset = part.stat().st_size if part.is_file() else 0
         try:
-            _stream_to_part(url, part, offset, on_progress, should_cancel, transport)
+            total = _stream_to_part(url, part, offset, on_progress, should_cancel, transport)
         except httpx.HTTPStatusError as exc:
-            # 4xx/5xx（如檔名打錯的 404）重試無意義，直接失敗
+            if exc.response.status_code == 416 and part.is_file():
+                # 罕見邊角：上次下載完成、但在 rename 前中斷 → .part 已是
+                # 完整檔，續傳的 Range 起點超出檔尾。驗遠端大小：相符直接
+                # 完工；不符（遠端已變更）砍掉 .part 重來——都不永久卡死
+                remote = _remote_size(url, transport)
+                if remote is None:  # 拿不到大小（多半是網路）：當網路錯誤重試
+                    stalled += 1
+                    if stalled > _MAX_STALLED_RETRIES:
+                        raise DownloadError(f"下載{error_label} 失敗：{exc}") from exc
+                    time.sleep(min(2**stalled, 30))
+                    continue
+                if part.stat().st_size == remote:
+                    break
+                part.unlink(missing_ok=True)
+                _etag_path(part).unlink(missing_ok=True)
+                continue
+            # 其他 4xx/5xx（如檔名打錯的 404）重試無意義，直接失敗
             raise DownloadError(f"下載{error_label} 失敗：{exc}") from exc
         except httpx.HTTPError as exc:
             # 連線中斷／逾時等網路錯誤：有進度就繼續從斷點重試
@@ -159,8 +180,38 @@ def _download_locked(
             if stalled:  # 有進度就立即重連，原地踏步才退避
                 time.sleep(min(2**stalled, 30))
             continue
-        part.replace(dest)
-        return dest
+        size = part.stat().st_size if part.is_file() else 0
+        if total is not None and size != total:
+            # 串流「正常結束」但大小不符：過長代表 .part 已壞 → 砍掉重來；
+            # 不足 → 視同斷線，從斷點續傳
+            if size > total:
+                part.unlink(missing_ok=True)
+                _etag_path(part).unlink(missing_ok=True)
+            stalled = 0 if size > offset else stalled + 1
+            if stalled > _MAX_STALLED_RETRIES:
+                raise DownloadError(
+                    f"下載{error_label} 失敗：檔案大小不符（{size}/{total} bytes）"
+                )
+            if stalled:
+                time.sleep(min(2**stalled, 30))
+            continue
+        break
+    _etag_path(part).unlink(missing_ok=True)
+    part.replace(dest)
+    return dest
+
+
+def _remote_size(url: str, transport: httpx.BaseTransport | None) -> int | None:
+    """HEAD 取得遠端檔案大小；失敗或未知回 None。"""
+    timeout = httpx.Timeout(_CONNECT_TIMEOUT, read=30.0)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True, transport=transport) as client:
+            resp = client.head(url)
+            resp.raise_for_status()
+            length = resp.headers.get("Content-Length")
+            return int(length) if length else None
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 # ---- whisper 模型（多檔 repo）----
@@ -250,12 +301,19 @@ def _list_whisper_files(repo: str, transport: httpx.BaseTransport | None) -> lis
         s["rfilename"]
         for s in siblings
         if "/" not in s["rfilename"]
+        and "\\" not in s["rfilename"]  # Windows 路徑分隔：擋 ..\..\x 逃逸
+        and ":" not in s["rfilename"]  # 磁碟機字首（C:）與 NTFS ADS
         and not s["rfilename"].startswith(".")
         and s["rfilename"] not in ("README.md",)
     ]
     if "model.bin" not in names:
         raise DownloadError(f"語音辨識模型 {repo} 缺少 model.bin，無法使用")
     return sorted(names, key=lambda n: (n == "model.bin", n))
+
+
+def _etag_path(part: Path) -> Path:
+    """記錄 .part 對應遠端版本（ETag）的 sidecar 檔。"""
+    return part.with_suffix(part.suffix + ".etag")
 
 
 def _stream_to_part(
@@ -265,17 +323,46 @@ def _stream_to_part(
     on_progress: Callable[[int, int | None], None] | None,
     should_cancel: Callable[[], bool] | None,
     transport: httpx.BaseTransport | None,
-) -> None:
-    """單次串流下載到 .part（自 offset 續傳）；網路錯誤原樣拋給呼叫端重試。"""
-    headers = {"Range": f"bytes={offset}-"} if offset else {}
+) -> int | None:
+    """單次串流下載到 .part（自 offset 續傳）；網路錯誤原樣拋給呼叫端重試。
+
+    回傳這次回應推得的檔案總大小（Content-Length + offset；未知為 None），
+    供呼叫端在 rename 前驗證 .part 完整性。續傳帶 If-Range（首次回應存下
+    的 ETag）：遠端檔已變更時伺服器改回 200 全新內容、自然重頭下載，
+    不會把兩個版本的位元組拼成壞檔。
+    """
+    etag_file = _etag_path(part)
+    headers: dict[str, str] = {}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+        try:
+            etag = etag_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            etag = ""  # 舊版留下的 .part 沒有 sidecar：退回無驗證續傳
+        if etag:
+            headers["If-Range"] = etag
     timeout = httpx.Timeout(_CONNECT_TIMEOUT, read=_READ_TIMEOUT)
     with httpx.Client(timeout=timeout, follow_redirects=True, transport=transport) as client:
         with client.stream("GET", url, headers=headers) as resp:
             resp.raise_for_status()
             if resp.status_code != 206:
-                offset = 0  # 伺服器不支援 Range：重頭下載
+                offset = 0  # 伺服器不支援 Range 或 If-Range 不符：重頭下載
             content_length = resp.headers.get("Content-Length")
-            total = int(content_length) + offset if content_length else None
+            try:
+                total = int(content_length) + offset if content_length else None
+            except ValueError:
+                total = None
+            if offset == 0:
+                # 全新內容：記下 ETag 供之後續傳驗證；記不下來只是失去
+                # If-Range 保護，不擋下載
+                try:
+                    etag = resp.headers.get("ETag", "")
+                    if etag:
+                        etag_file.write_text(etag, encoding="utf-8")
+                    else:
+                        etag_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
             done = offset
             mode = "ab" if offset else "wb"
             with part.open(mode) as f:
@@ -286,3 +373,4 @@ def _stream_to_part(
                     done += len(chunk)
                     if on_progress is not None:
                         on_progress(done, total)
+            return total
