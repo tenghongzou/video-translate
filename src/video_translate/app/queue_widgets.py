@@ -96,8 +96,12 @@ class JobRowWidget(QFrame):
         self._progress_bar.setRange(0, 100)
         layout.addWidget(self._progress_bar)
 
+        # 狀態/錯誤訊息一律「單行省略」，嚴禁 setWordWrap：換行會讓列高
+        # 隨寬度回饋，QScrollArea 捲軸出現/消失改變內容寬度時就會
+        # 寬→高→捲軸→寬 無窮振盪，同步重排直接堆疊溢位（0xC00000FD，
+        # 實際在起動與開跑時都炸過）。完整訊息在 tooltip 與輔助描述。
+        self._stage_full = ""
         self._stage_label = QLabel(self)
-        self._stage_label.setWordWrap(True)  # 錯誤訊息可能很長，允許換行
         # 階段文字帶 k/n 與剩餘時間（「42/120 句 · 約剩 3 分鐘」），套等寬數字
         tokens.apply_type(self._stage_label, tokens.FOOTNOTE, tabular=True)
         layout.addWidget(self._stage_label)
@@ -151,7 +155,9 @@ class JobRowWidget(QFrame):
         # total<=0 時 stage_text 已含 detail（見 format_stage_progress），別重複
         if item.detail and item.status == "running" and item.total > 0:
             text = f"{text}　{item.detail}"
-        self._stage_label.setText(text)
+        self._stage_full = text
+        self._stage_label.setToolTip(text)  # 顯示可能被截斷，tooltip 永遠完整
+        self._update_stage_elide()
         self._stage_label.setStyleSheet(f"color: {theme.detail_text_color(item.status)};")
 
         # VoiceOver 命名（隨狀態同步更新）；description 帶階段/錯誤內容，
@@ -203,9 +209,18 @@ class JobRowWidget(QFrame):
             metrics.elidedText(self._full_name, Qt.TextElideMode.ElideMiddle, width)
         )
 
+    def _update_stage_elide(self) -> None:
+        """狀態/錯誤訊息單行尾端截斷（…）；resizeEvent 時重算。"""
+        metrics = self._stage_label.fontMetrics()
+        width = max(self._stage_label.width(), 0)
+        self._stage_label.setText(
+            metrics.elidedText(self._stage_full, Qt.TextElideMode.ElideRight, width)
+        )
+
     def resizeEvent(self, event) -> None:  # noqa: ANN001
         super().resizeEvent(event)
         self._update_name_elide()
+        self._update_stage_elide()
 
     def _reveal_in_folder(self) -> None:
         item = self._model.item(self._row)

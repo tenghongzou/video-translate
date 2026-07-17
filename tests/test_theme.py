@@ -117,3 +117,25 @@ def test_dark_palette_contrast_aa(token: str) -> None:
     for bg in ("bg-surface", "bg-window"):
         ratio = _contrast(palette[token], palette[bg])
         assert ratio >= 4.5, f"{token} 對 {bg} 僅 {ratio:.2f}:1"
+
+
+def test_no_word_wrap_in_queue_rows() -> None:
+    """佇列列（queue_widgets）禁止 setWordWrap：列在 widgetResizable 的
+    QScrollArea 裡，換行 label 讓列高隨寬度回饋，垂直捲軸出現/消失改變
+    內容寬度時會寬→高→捲軸無窮振盪，同步重排直接堆疊溢位
+    （Qt6Gui 0xC00000FD；crash dump 實證，起動與開跑時都炸過）。
+    長訊息一律單行省略＋tooltip。"""
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "video_translate" / "app" / "queue_widgets.py"
+    )
+    offenders = [
+        f"queue_widgets.py:{lineno}"
+        for lineno, line in enumerate(
+            src.read_text(encoding="utf-8").splitlines(), start=1
+        )
+        if "setWordWrap(" in line
+    ]
+    assert not offenders, offenders
