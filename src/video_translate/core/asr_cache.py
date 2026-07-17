@@ -15,7 +15,9 @@ from pathlib import Path
 from .types import Segment
 
 _MAX_ENTRIES = 20
-_FORMAT_VERSION = 1
+# v2：asr 加入 VAD 崩潰重跑與解碼截斷後援——v1 的結果可能大片掉句，
+# 版本升級讓舊快取自然失效、重新辨識
+_FORMAT_VERSION = 2
 
 
 def cache_dir() -> Path:

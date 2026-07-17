@@ -13,6 +13,9 @@ from .types import CancelCheck, EngineSettings, JobCancelled, ProgressCallback, 
 
 _SAMPLE_RATE = 16000
 _CHUNK_SECONDS = 600  # 10 分鐘一塊（20 分鐘以內實測無漂移）
+# whisper 解碼視窗僅 30 秒，正常 segment 不可能更長；超過即為 VAD 時間戳崩潰
+# （VAD 漏抓大片語音時，還原時間戳會把 segment 拉到跨數分鐘）
+_MAX_SANE_SEGMENT_SECONDS = 60.0
 
 
 def _model_dir() -> str:
@@ -83,11 +86,47 @@ def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> li
     return list(range(0, total_samples, chunk))
 
 
-def decode_media(media: Path):
+def _decode_via_ffmpeg(media: Path, ffmpeg: str):
+    """用 ffmpeg CLI 解碼為 16kHz mono float32 波形。
+
+    PyAV 對部分損傷檔案會中途放棄且不報錯（實測 89 分鐘的片只回 4 分鐘），
+    ffmpeg 卻能解到底；此為 decode_audio 結果過短時的後援路徑。
+    """
+    import subprocess
+
+    import numpy as np
+
+    result = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(media), "-vn",
+         "-f", "s16le", "-ac", "1", "-ar", str(_SAMPLE_RATE), "-"],
+        capture_output=True,
+    )
+    if result.returncode != 0 or not result.stdout:
+        stderr = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"ffmpeg 解碼失敗：{stderr or f'exit {result.returncode}'}")
+    return np.frombuffer(result.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def is_vad_collapsed(segments) -> bool:
+    """該塊的 VAD 是否時間戳崩潰（存在長得不可能的 segment）。
+
+    實測（start-257 40–50 分鐘段）：VAD 漏抓大片語音時只回 5 句，
+    其中單句跨 318 秒；同段關 VAD 可得 29 句正常字幕。以「超過
+    _MAX_SANE_SEGMENT_SECONDS 的 segment」為崩潰訊號——真無語音的
+    安靜塊（0 句）不會誤中，不用白付重跑的代價。
+    """
+    return any(
+        seg.end - seg.start > _MAX_SANE_SEGMENT_SECONDS for seg in segments
+    )
+
+
+def decode_media(media: Path, on_progress: ProgressCallback | None = None):
     """解碼影音檔為 16kHz mono 波形；錯誤一律轉成含檔名的人話訊息。
 
     沒有音軌的影片（如未開麥克風的螢幕錄影）在 decode_audio 內
     會炸出隱晦的 IndexError（tuple index out of range），先驗再解。
+    解完比對容器宣告的時長：明顯過短（PyAV 靜默截斷）就改用 ffmpeg
+    重解，兩者取較長者；沒有 ffmpeg 時如實警告，不讓字幕無聲缺一大段。
     """
     import av
     from faster_whisper.audio import decode_audio
@@ -95,14 +134,40 @@ def decode_media(media: Path):
     try:
         with av.open(str(media), metadata_errors="ignore") as container:
             has_audio = bool(container.streams.audio)
+            expected = (
+                container.duration / 1_000_000 if container.duration else None
+            )
     except Exception as exc:  # noqa: BLE001 - av 例外型別繁雜
         raise RuntimeError(f"無法開啟影音檔 {media.name}：{exc}") from exc
     if not has_audio:
         raise RuntimeError(f"{media.name} 沒有音軌，無法辨識語音")
     try:
-        return decode_audio(str(media), sampling_rate=_SAMPLE_RATE)
+        audio = decode_audio(str(media), sampling_rate=_SAMPLE_RATE)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"解碼 {media.name} 音訊失敗：{exc}") from exc
+
+    decoded = len(audio) / _SAMPLE_RATE
+    if expected is None or decoded >= expected * 0.95 or expected - decoded < 5:
+        return audio
+
+    from .audio import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        if on_progress is not None:
+            on_progress(
+                "transcribe", 0, 0,
+                f"警告：音訊只解出 {decoded / 60:.0f} 分鐘（全長 "
+                f"{expected / 60:.0f} 分鐘），字幕將不完整；安裝 ffmpeg 可修復",
+            )
+        return audio
+    if on_progress is not None:
+        on_progress("transcribe", 0, 0, "音訊解碼不完整，改用 ffmpeg 重新解碼…")
+    try:
+        fixed = _decode_via_ffmpeg(media, ffmpeg)
+    except (OSError, RuntimeError):
+        return audio  # 後援也失敗：退回原結果，至少保住已解出的部分
+    return fixed if len(fixed) > len(audio) else audio
 
 
 def transcribe(
@@ -140,9 +205,23 @@ def transcribe(
     language = None if source_lang == "auto" else source_lang
 
     on_progress("transcribe", 0, 0, "解碼音訊…")
-    audio = decode_media(media)
+    audio = decode_media(media, on_progress)
     _check_cancel()
     duration = int(len(audio) / _SAMPLE_RATE)
+
+    def transcribe_chunk(chunk, lang, vad: bool):
+        raw_segments, info = model.transcribe(
+            chunk,
+            language=lang,
+            vad_filter=vad,
+            # 長段非語音會讓解碼器以幻覺文字為前文而連鎖崩潰
+            condition_on_previous_text=False,
+        )
+        collected = []
+        for seg in raw_segments:
+            _check_cancel()
+            collected.append(seg)
+        return collected, info
 
     segments: list[Segment] = []
     detected: str | None = language
@@ -150,22 +229,22 @@ def transcribe(
         _check_cancel()
         offset = start_sample / _SAMPLE_RATE
         chunk = audio[start_sample : start_sample + _CHUNK_SECONDS * _SAMPLE_RATE]
-        raw_segments, info = model.transcribe(
-            chunk,
-            language=detected,
-            vad_filter=True,
-            # 長段非語音會讓解碼器以幻覺文字為前文而連鎖崩潰
-            condition_on_previous_text=False,
-        )
-        chunk_has_speech = False
-        for seg in raw_segments:
-            _check_cancel()
-            chunk_has_speech = True
+        chunk_segments, info = transcribe_chunk(chunk, detected, vad=True)
+        if is_vad_collapsed(chunk_segments):
+            # VAD 漏抓大片語音（氣音、吵雜背景實測會全漏），該塊改關
+            # VAD 重跑；句數更多才採用——關 VAD 在真無語音處可能產生幻覺句
+            on_progress(
+                "transcribe", int(offset), duration, "語音偵測異常，此段重新辨識…"
+            )
+            retry_segments, retry_info = transcribe_chunk(chunk, detected, vad=False)
+            if len(retry_segments) > len(chunk_segments):
+                chunk_segments, info = retry_segments, retry_info
+        for seg in chunk_segments:
             segments.append(
                 Segment(start=offset + seg.start, end=offset + seg.end, text=seg.text)
             )
             on_progress("transcribe", int(offset + seg.end), duration, seg.text)
-        if detected is None and chunk_has_speech:
+        if detected is None and chunk_segments:
             detected = info.language  # 鎖定第一個有語音的塊偵測到的語言
         # 無語音的塊也要推進進度，避免進度條長時間卡住
         on_progress(

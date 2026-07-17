@@ -10,8 +10,30 @@ from video_translate.core.asr import (
     _SAMPLE_RATE,
     chunk_offsets,
     decode_media,
+    is_vad_collapsed,
     is_whisper_cached,
 )
+
+
+class FakeSeg:
+    def __init__(self, start: float, end: float):
+        self.start = start
+        self.end = end
+
+
+class TestIsVadCollapsed:
+    """VAD 崩潰訊號：塊內存在長得不可能的 segment（whisper 視窗僅 30 秒）。"""
+
+    def test_empty_chunk_not_collapsed(self):
+        """真無語音的安靜塊不得誤判，避免白付關 VAD 重跑的代價。"""
+        assert is_vad_collapsed([]) is False
+
+    def test_normal_segments_not_collapsed(self):
+        assert is_vad_collapsed([FakeSeg(0, 5.2), FakeSeg(6, 29.9)]) is False
+
+    def test_giant_segment_is_collapsed(self):
+        """實測崩潰型態：5 句中單句跨 318 秒（start-257 40–50 分鐘段）。"""
+        assert is_vad_collapsed([FakeSeg(0, 3), FakeSeg(53.6, 371.7)]) is True
 
 
 def test_chunk_offsets_short_audio_single_chunk():
@@ -83,6 +105,80 @@ class TestDecodeMedia:
         path.write_text("這不是影片")
         with pytest.raises(RuntimeError, match="無法開啟影音檔"):
             decode_media(path)
+
+
+class TestDecodeTruncationFallback:
+    """PyAV 靜默截斷防護：解碼結果遠短於容器時長時走 ffmpeg 後援。
+
+    實測 89 分鐘的 mp4 PyAV 只回 4 分鐘且不報錯，ffmpeg 能解到底。
+    """
+
+    @pytest.fixture
+    def long_wav(self, tmp_path):
+        """容器宣告 60 秒的真實 wav（PyAV 可讀出正確 duration）。"""
+        path = tmp_path / "long.wav"
+        with wave.open(str(path), "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(b"\x00\x01" * 16000 * 60)
+        return path
+
+    @pytest.fixture
+    def _truncating_decode(self, monkeypatch):
+        """模擬 PyAV 中途放棄：只回傳 2 秒波形。"""
+        import numpy as np
+        from faster_whisper import audio as fw_audio
+
+        monkeypatch.setattr(
+            fw_audio,
+            "decode_audio",
+            lambda *a, **kw: np.zeros(_SAMPLE_RATE * 2, dtype=np.float32),
+        )
+
+    def test_falls_back_to_ffmpeg(self, long_wav, _truncating_decode, monkeypatch):
+        import numpy as np
+
+        from video_translate.core import audio as audio_mod
+
+        monkeypatch.setattr(audio_mod, "find_ffmpeg", lambda: "ffmpeg")
+        full = np.zeros(_SAMPLE_RATE * 60, dtype=np.float32)
+        monkeypatch.setattr(asr, "_decode_via_ffmpeg", lambda media, ffmpeg: full)
+        assert len(decode_media(long_wav)) == len(full)
+
+    def test_warns_when_ffmpeg_missing(self, long_wav, _truncating_decode, monkeypatch):
+        """沒有後援可用時要如實警告，不能讓字幕無聲缺一大段。"""
+        from video_translate.core import audio as audio_mod
+
+        monkeypatch.setattr(audio_mod, "find_ffmpeg", lambda: None)
+        messages: list[str] = []
+        audio = decode_media(
+            long_wav, lambda stage, done, total, detail: messages.append(detail)
+        )
+        assert len(audio) == _SAMPLE_RATE * 2  # 退回已解出的部分
+        assert any("不完整" in m for m in messages)
+
+    def test_ffmpeg_failure_keeps_partial_audio(
+        self, long_wav, _truncating_decode, monkeypatch
+    ):
+        from video_translate.core import audio as audio_mod
+
+        monkeypatch.setattr(audio_mod, "find_ffmpeg", lambda: "ffmpeg")
+
+        def boom(media, ffmpeg):
+            raise RuntimeError("ffmpeg 解碼失敗")
+
+        monkeypatch.setattr(asr, "_decode_via_ffmpeg", boom)
+        assert len(decode_media(long_wav)) == _SAMPLE_RATE * 2
+
+    def test_complete_decode_skips_fallback(self, long_wav, monkeypatch):
+        """解碼完整時不得動用 ffmpeg（正常路徑零額外成本）。"""
+        from video_translate.core import audio as audio_mod
+
+        monkeypatch.setattr(
+            audio_mod, "find_ffmpeg", lambda: pytest.fail("解碼完整仍嘗試後援")
+        )
+        assert len(decode_media(long_wav)) == _SAMPLE_RATE * 60
 
 
 class TestIsWhisperCached:
