@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 import threading
@@ -84,28 +83,19 @@ def burn_skip_reason(subtitle: Path) -> str | None:
 
 
 def _probe_duration(video: Path) -> float:
-    """ffprobe 取得影片秒數；失敗回傳 0（僅影響進度顯示，不影響燒錄）。"""
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe is None:
-        return 0.0
+    """PyAV 取得影片秒數；失敗回傳 0（僅影響進度顯示，不影響燒錄）。
+
+    改用專案已內建的 PyAV 而非 ffprobe，打包產物就不必多帶一支 ~100MB 的
+    ffprobe（隨包的 ffmpeg 只有一支執行檔）。
+    """
     try:
-        result = subprocess.run(
-            [
-                ffprobe,
-                "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(video),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-            timeout=30,
-        )
-        return float(result.stdout.strip())
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        import av
+
+        with av.open(str(video)) as container:
+            if container.duration is None:
+                return 0.0
+            return container.duration / av.time_base
+    except Exception:  # noqa: BLE001 - 任何開檔/解析錯誤都只影響進度顯示
         return 0.0
 
 

@@ -12,7 +12,12 @@
   llama_cpp/lib/ 下，用 collect_dynamic_libs 收；collect_data_files 另收
   py.typed（本版無鬆散 .metal shader，Metal 後端已編進 libggml-metal.dylib，
   若未來版本改回鬆散資源檔也一併涵蓋）。GGUF 模型不打包，首次使用下載。
-- ffmpeg 不打包：執行期偵測 PATH，程式內已有安裝引導訊息。
+- ffmpeg 隨包（martin-riedl.de arm64 靜態版，GPL，含 libass）：
+  scripts/fetch_ffmpeg.py 先下載到 packaging/vendor/，spec 以 binaries 收入
+  （目的地 '.' → Contents/Frameworks，PyInstaller 6+ 的 sys._MEIPASS 指向該處，
+  core/audio.py 凍結時優先用它）。授權文本 packaging/licenses/ 一併收進。
+  將來上 Developer ID 簽章時，binaries 內的 Mach-O 會被 PyInstaller 自動重簽。
+  研究依據見 docs/ffmpeg-bundling-research.md。
 - PySide6 只留 App 真正用到的模組；QtWebEngine/Qt3D/QtQuick 等大型模組
   全排除瘦身。**QtSvg 與 imageformats/libqsvg plugin 不可排除**——App 圖示
   以 SVG render（video_translate.app.icons），排掉會全部變空白。
@@ -46,6 +51,19 @@ binaries = (
     # llama-cpp-python 的 libllama/libggml 系 dylib（llama_cpp/lib/）
     + collect_dynamic_libs("llama_cpp")
 )
+
+# 隨包 ffmpeg：fetch_ffmpeg.py 下載釘選版本並驗 SHA256；漏跑就直接擋下建置。
+# 注意 vendor 版為 arm64-only，與「產物架構跟隨建置機器（Apple Silicon）」一致。
+_VENDOR_FFMPEG = PROJECT_ROOT / "packaging" / "vendor" / "macos-arm64" / "ffmpeg"
+if not _VENDOR_FFMPEG.exists():
+    raise SystemExit(
+        "缺 packaging/vendor/macos-arm64/ffmpeg —— 先執行 "
+        "`.venv/bin/python scripts/fetch_ffmpeg.py --platform macos`"
+    )
+binaries += [(str(_VENDOR_FFMPEG), ".")]
+
+# ffmpeg（GPL）授權全文與第三方聲明，隨產物散布是 GPL 的散布義務
+datas += [(str(PROJECT_ROOT / "packaging" / "licenses"), "licenses")]
 
 hiddenimports = [
     # App 圖示以 SVG render：QtSvg 沒被任何模組顯式 import（QPixmap 走

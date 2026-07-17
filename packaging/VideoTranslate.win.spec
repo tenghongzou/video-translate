@@ -15,7 +15,12 @@
 共用決策（同 macOS spec）：
 - opencc 字典 JSON、faster_whisper VAD assets 用 collect_data_files 收齊。
 - ctranslate2 / llama_cpp 的原生 DLL 用 collect_dynamic_libs 收。
-- ffmpeg 不打包：執行期偵測 PATH。GGUF / whisper 模型不打包，首次下載。
+- ffmpeg 隨包（gyan.dev essentials，GPLv3，含 libass+libx264）：
+  scripts/fetch_ffmpeg.py 先下載到 packaging/vendor/，spec 以 binaries 收入
+  _internal 根；執行期由 core/audio.py 用 sys._MEIPASS 定位（凍結時優先於
+  PATH）。授權文本 packaging/licenses/ 一併收進 licenses/。
+  研究依據見 docs/ffmpeg-bundling-research.md。
+- GGUF / whisper 模型不打包，首次下載。
 - QtSvg 與 imageformats/qsvg plugin 不可排除——App 圖示以 SVG render。
 """
 
@@ -40,6 +45,18 @@ binaries = (
     collect_dynamic_libs("ctranslate2")
     + collect_dynamic_libs("llama_cpp")
 )
+
+# 隨包 ffmpeg：fetch_ffmpeg.py 下載釘選版本並驗 SHA256；漏跑就直接擋下建置
+_VENDOR_FFMPEG = PROJECT_ROOT / "packaging" / "vendor" / "windows-x64" / "ffmpeg.exe"
+if not _VENDOR_FFMPEG.exists():
+    raise SystemExit(
+        "缺 packaging/vendor/windows-x64/ffmpeg.exe —— 先執行 "
+        "`.venv\\Scripts\\python scripts/fetch_ffmpeg.py --platform windows`"
+    )
+binaries += [(str(_VENDOR_FFMPEG), ".")]
+
+# ffmpeg（GPLv3）授權全文與第三方聲明，隨產物散布是 GPL 的散布義務
+datas += [(str(PROJECT_ROOT / "packaging" / "licenses"), "licenses")]
 
 hiddenimports = [
     "PySide6.QtSvg",

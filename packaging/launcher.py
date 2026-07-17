@@ -2,7 +2,8 @@
 
 `VideoTranslate --self-check`：不啟動 GUI，僅驗證打包後關鍵相依可正常
 import（opencc 字典、faster-whisper、ctranslate2、PySide6 與 SVG 圖示
-render、PyAV），成功印出 OK 後退出——作為打包產物的永久診斷功能。
+render、PyAV、隨包 ffmpeg 的定位與 subtitles filter），成功印出 OK 後
+退出——作為打包產物的永久診斷功能。
 
 `VideoTranslate --cli <args...>`：走 CLI 進入點跑完整 pipeline，
 不開 GUI——可在終端機直接測試打包產物的字幕流程。
@@ -77,11 +78,21 @@ def _self_check() -> int:
 
         return f"version {av.__version__}"
 
+    def _ffmpeg() -> str:
+        # 驗證隨包 ffmpeg 可被定位（sys._MEIPASS）且具 subtitles filter（libass）
+        from video_translate.core.audio import _bundled_ffmpeg
+        from video_translate.core.burn import find_burn_ffmpeg
+
+        path = find_burn_ffmpeg()
+        origin = "bundled" if path == _bundled_ffmpeg() else "PATH"
+        return f"{origin}: {path}"
+
     check("opencc", _opencc)
     check("faster_whisper", _faster_whisper)
     check("ctranslate2", _ctranslate2)
     check("PySide6/SVG icons", _qt)
     check("av", _av)
+    check("ffmpeg (burn)", _ffmpeg)
 
     if failures:
         print(f"self-check FAILED ({len(failures)} error(s))")

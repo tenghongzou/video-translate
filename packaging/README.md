@@ -21,7 +21,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 以 `scripts\make_icon_win.py` 產生 `packaging\VideoTranslate.ico`（與 macOS 同一套
 SVG）。spec 為 `packaging\VideoTranslate.win.spec`，與 macOS 版差異：無 BUNDLE、
 keyring 後端改 `keyring.backends.Windows`、圖示用 `.ico`、Qt 修剪路徑改 Windows
-佈局。約 366 MB。
+佈局。約 463 MB（含隨包 ffmpeg 102 MB）。
 
 > `scripts\build_windows.ps1` 刻意保持純 ASCII——Windows PowerShell 5.1 以 ANSI
 > code page（繁中為 cp950）讀 `.ps1`，非 ASCII 註解會讓解析崩潰。
@@ -65,8 +65,14 @@ $p = Start-Process dist\VideoTranslate\VideoTranslate.exe --self-check `
   QtQuick/QtPdf framework（virtualkeyboard 輸入法 plugin 與 qpdf 圖片
   plugin，本 App 用不到）。**QtSvg 與 imageformats/libqsvg plugin 不可排除**——App 圖示以 SVG
   render（`video_translate.app.icons`），排掉會全部變空白。
-- **ffmpeg 不打包**：執行期偵測 PATH，找不到時 App 內已有安裝引導
-  （`brew install ffmpeg`）。
+- **ffmpeg 隨包**（研究依據：`docs/ffmpeg-bundling-research.md`）：
+  `scripts/fetch_ffmpeg.py` 下載釘選版本（URL＋SHA256 寫死；macOS 用
+  martin-riedl.de arm64、Windows 用 gyan.dev essentials，皆 GPL、含 libass），
+  解到 `packaging/vendor/`（gitignored），spec 以 `binaries` 收入——放
+  binaries 而非 datas，macOS 簽章時才會被 PyInstaller 自動重簽。執行期
+  `core/audio.py` 凍結時以 `sys._MEIPASS` 定位隨包版、優先於 PATH。
+  ffprobe 不隨包：片長改用 PyAV 取得。`packaging/licenses/`（GPL 全文＋
+  第三方聲明）一併收進產物 `licenses/`，履行 GPL 散布義務。
 - whisper 模型與 embedded 引擎的 GGUF 模型皆不打包：首次執行下載至
   platformdirs 資料目錄。
 
@@ -79,6 +85,7 @@ $p = Start-Process dist\VideoTranslate\VideoTranslate.exe --self-check `
   Intel mac 需在 Intel 機器（或 CI）上另行建置。
 - **Windows / Linux 尚未涵蓋**：PyInstaller 無法跨平台建置，待 GitHub Actions
   matrix（PLAN 10.4）：Windows onedir exe、Linux AppImage。
-- App 大小約 239MB，大宗為 PySide6（~52MB）、onnxruntime（VAD 用，~64MB）、
-  PyAV 內嵌 ffmpeg 函式庫（faster-whisper 解碼用，~43MB），已無明顯可再砍項。
+- App 大小約 305MB，大宗為 PySide6（~52MB）、onnxruntime（VAD 用，~64MB）、
+  隨包 ffmpeg（燒錄用，~66MB）、PyAV 內嵌 ffmpeg 函式庫（faster-whisper
+  解碼用，~43MB），已無明顯可再砍項。
 - 無自訂 icon（`icon=None`），待設計資源後補上。

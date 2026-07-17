@@ -15,6 +15,10 @@ if (-not (Test-Path (Join-Path $root "packaging\VideoTranslate.ico"))) {
     & $py scripts\make_icon_win.py
 }
 
+# Fetch the pinned ffmpeg build for bundling (skips if already present)
+& $py scripts\fetch_ffmpeg.py --platform windows
+if ($LASTEXITCODE -ne 0) { throw "fetch_ffmpeg.py failed (exit $LASTEXITCODE)" }
+
 & $py -m PyInstaller packaging\VideoTranslate.win.spec `
     --noconfirm `
     --distpath dist `

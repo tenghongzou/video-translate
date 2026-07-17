@@ -7,6 +7,8 @@ __pycache__/
 # PyInstaller
 build/
 dist/
+# 隨包 ffmpeg（scripts/fetch_ffmpeg.py 下載，~100MB 不進版控）
+packaging/vendor/
 
 # 測試/工具
 .pytest_cache/

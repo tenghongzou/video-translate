@@ -22,7 +22,8 @@
 ## 需求
 
 - **Python ≥ 3.11**
-- **ffmpeg**（不隨程式打包，需自行安裝並在 PATH 中）
+- **ffmpeg**（僅「燒錄字幕」需要；**打包版 App 已隨附**，免安裝。
+  從原始碼執行時需自行安裝並在 PATH 中）
   - Windows：`winget install Gyan.FFmpeg`（燒錄需含 libass 的版本）
   - macOS：`brew install ffmpeg`
 - **GPU（選用）**：有 NVIDIA GPU 時 `faster-whisper` 會大幅加速；無 GPU 亦可 CPU 執行。
@@ -107,7 +108,9 @@ GUI 的「設定」對話框可切換引擎並保存；設定存於各平台的�
 
 ## 打包成桌面 App
 
-不含 ffmpeg 與模型（皆執行期偵測／下載）。詳見 [`packaging/README.md`](packaging/README.md)。
+ffmpeg 已隨包（GPL build，含 libass；授權見產物內 `licenses/`，研究依據
+[`docs/ffmpeg-bundling-research.md`](docs/ffmpeg-bundling-research.md)）；
+模型不含（首次使用時下載）。詳見 [`packaging/README.md`](packaging/README.md)。
 
 **Windows**（產出 `dist\VideoTranslate\VideoTranslate.exe`）：
 
