@@ -58,6 +58,77 @@ def test_translate_rejects_line_count_violation() -> None:
         pipeline._translate(_segments(3), "ja", _ShortEngine(), lambda *a: None, None)
 
 
+# ---- _translate 平行路徑（chunk_concurrency > 1）----
+
+
+class _ParallelRecordingEngine(TranslationEngine):
+    """執行緒安全版記錄引擎，宣告可平行送批。"""
+
+    name = "fake-parallel"
+    chunk_concurrency = 3
+
+    def __init__(self) -> None:
+        import threading
+
+        self.calls: list[tuple[list[str], str]] = []
+        self._lock = threading.Lock()
+
+    def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+        with self._lock:
+            self.calls.append((list(lines), context))
+        return [f"譯{line}" for line in lines]
+
+
+def test_translate_parallel_uses_source_context() -> None:
+    """平行路徑：批間脈絡是前批「原文」尾 5 行（譯文彼時未產出）。"""
+    segments = _segments(85)
+    engine = _ParallelRecordingEngine()
+    progress: list[tuple] = []
+    pipeline._translate(segments, "ja", engine, lambda *a: progress.append(a), None)
+
+    assert all(seg.translation == f"譯{seg.text}" for seg in segments)
+    # 完成順序不定，用批首行對回各批應得的脈絡
+    by_first = {lines[0]: ctx for lines, ctx in engine.calls}
+    assert by_first["line0"] == ""
+    assert by_first["line40"] == "\n".join(f"line{i}" for i in range(35, 40))
+    assert by_first["line80"] == "\n".join(f"line{i}" for i in range(75, 80))
+    # 進度單調遞增、最終到 85
+    dones = [p[1] for p in progress if p[0] == "translate"]
+    assert dones == sorted(dones) and dones[-1] == 85
+
+
+def test_translate_parallel_propagates_engine_error() -> None:
+    class _FlakyEngine(_ParallelRecordingEngine):
+        def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+            if lines[0] == "line40":
+                raise TranslationError("這批壞了")
+            return super().translate_chunk(
+                lines, source_lang=source_lang, context=context, glossary=glossary
+            )
+
+    with pytest.raises(TranslationError, match="這批壞了"):
+        pipeline._translate(_segments(85), "ja", _FlakyEngine(), lambda *a: None, None)
+
+
+def test_translate_parallel_rejects_line_count_violation() -> None:
+    class _ShortParallelEngine(_ParallelRecordingEngine):
+        def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+            return ["只有一行"]
+
+    with pytest.raises(TranslationError, match="不符"):
+        pipeline._translate(
+            _segments(85), "ja", _ShortParallelEngine(), lambda *a: None, None
+        )
+
+
+def test_translate_single_chunk_stays_sequential() -> None:
+    """只有一批時不開執行緒池，走串行路徑（行為與舊版相同）。"""
+    segments = _segments(5)
+    engine = _ParallelRecordingEngine()
+    pipeline._translate(segments, "ja", engine, lambda *a: None, None)
+    assert engine.calls == [([f"line{i}" for i in range(5)], "")]
+
+
 # ---- _verify：殘留簡體重翻與降級 ----
 
 
@@ -101,6 +172,98 @@ def test_verify_degrades_when_retry_fails(monkeypatch) -> None:
 
     assert segments[0].translation == "壞字"  # to_zh_tw 的結果照樣落盤
     assert progress  # 校驗流程走完，進度照報
+
+
+def test_verify_retranslates_untranslated_line() -> None:
+    """譯文＝原文且原文是英文句 → 沒翻到，重翻一次並採用修正結果。"""
+    segments = _segments(2)
+    segments[0].translation = "Thank you very much"
+    segments[0].text = "Thank you very much"
+    segments[1].translation = "正常譯文"
+    engine = _RecordingEngine()
+    pipeline._verify(segments, "en", engine, lambda *a: None, None)
+
+    assert engine.calls == [(["Thank you very much"], "")]
+    assert segments[0].translation == "譯Thank you very much"
+    assert segments[1].translation == "正常譯文"
+
+
+def test_verify_keeps_original_when_retry_no_better() -> None:
+    """重翻沒有讓問題變少 → 保留原結果，不能把對的改壞（或白改）。"""
+
+    class _EchoEngine(TranslationEngine):
+        name = "echo"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+            self.calls += 1
+            return list(lines)  # 重翻仍是原文 → 問題沒變少
+
+    segments = _segments(1)
+    segments[0].text = "Thank you very much"
+    segments[0].translation = "Thank you very much"
+    engine = _EchoEngine()
+    pipeline._verify(segments, "en", engine, lambda *a: None, None)
+
+    assert engine.calls == 1
+    assert segments[0].translation == "Thank you very much"
+
+
+def test_verify_retry_budget_caps_total_retranslations() -> None:
+    """病態輸入（整批都沒翻）不能讓校驗把全片再翻一次：預算封頂。"""
+
+    class _EchoEngine(TranslationEngine):
+        name = "echo"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+            self.calls += 1
+            return list(lines)
+
+    segments = _segments(50)
+    for seg in segments:
+        seg.text = f"This is english line {seg.start}"
+        seg.translation = seg.text
+    engine = _EchoEngine()
+    pipeline._verify(segments, "en", engine, lambda *a: None, None)
+
+    assert engine.calls == max(10, 50 // 5)  # 預算 = 兩成的行
+
+
+def test_verify_glossary_lint_gated_by_engine() -> None:
+    """術語違規只對吃術語表的引擎（claude 系）lint；其他引擎重翻也治不了。"""
+
+    class _GlossaryFixEngine(TranslationEngine):
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def translate_chunk(self, lines, *, source_lang, context="", glossary=None):
+            self.calls += 1
+            return ["鳴人在這裡出現"]
+
+    glossary = {"Naruto": "鳴人"}
+    segments = _segments(1)
+    segments[0].text = "Naruto appears here"
+    segments[0].translation = "鳴門在這裡出現"  # 違反術語表
+
+    # 不吃術語表的引擎：不 lint、不重翻
+    engine = _GlossaryFixEngine()
+    pipeline._verify(segments, "en", engine, lambda *a: None, None, glossary)
+    assert engine.calls == 0
+    assert segments[0].translation == "鳴門在這裡出現"
+
+    # claude 系引擎：lint 出違規、重翻後修正
+    engine = _GlossaryFixEngine()
+    engine.name = "claude"
+    pipeline._verify(segments, "en", engine, lambda *a: None, None, glossary)
+    assert engine.calls == 1
+    assert segments[0].translation == "鳴人在這裡出現"
 
 
 # ---- _fail_fast：開工前的快速檢查 ----

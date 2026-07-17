@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import asr, asr_cache, model_store, segmenter
@@ -28,6 +29,19 @@ def _check_cancel(should_cancel: CancelCheck | None) -> None:
         raise JobCancelled()
 
 
+def _apply_chunk(chunk: list[Segment], translations: list[str]) -> None:
+    """把一批譯文寫回 segments；行數違約直接報錯。"""
+    from .translator.base import TranslationError
+
+    # base.py 的契約：行數必須相等。違約的引擎不能靜默截斷成錯位字幕
+    if len(translations) != len(chunk):
+        raise TranslationError(
+            f"翻譯引擎回傳 {len(translations)} 行，與輸入 {len(chunk)} 行不符"
+        )
+    for seg, translation in zip(chunk, translations):
+        seg.translation = translation
+
+
 def _translate(
     segments: list[Segment],
     source_lang: str,
@@ -36,29 +50,77 @@ def _translate(
     should_cancel: CancelCheck | None,
     glossary: dict[str, str] | None = None,
 ) -> None:
-    from .translator.base import TranslationError
-
     total = len(segments)
+    chunks = [segments[o : o + CHUNK_SIZE] for o in range(0, total, CHUNK_SIZE)]
+    concurrency = getattr(engine, "chunk_concurrency", 1)
+    if concurrency > 1 and len(chunks) > 1:
+        _translate_parallel(chunks, total, source_lang, engine, concurrency,
+                            on_progress, should_cancel, glossary)
+        return
+
     context = ""
-    for offset in range(0, total, CHUNK_SIZE):
+    done = 0
+    for chunk in chunks:
         _check_cancel(should_cancel)
-        chunk = segments[offset : offset + CHUNK_SIZE]
         translations = engine.translate_chunk(
             [seg.text for seg in chunk],
             source_lang=source_lang,
             context=context,
             glossary=glossary,
         )
-        # base.py 的契約：行數必須相等。違約的引擎不能靜默截斷成錯位字幕
-        if len(translations) != len(chunk):
-            raise TranslationError(
-                f"翻譯引擎回傳 {len(translations)} 行，與輸入 {len(chunk)} 行不符"
-            )
-        for seg, translation in zip(chunk, translations):
-            seg.translation = translation
+        _apply_chunk(chunk, translations)
         context = "\n".join(translations[-CONTEXT_LINES:])
-        done = min(offset + CHUNK_SIZE, total)
+        done += len(chunk)
         on_progress("translate", done, total, translations[-1] if translations else "")
+
+
+def _translate_parallel(
+    chunks: list[list[Segment]],
+    total: int,
+    source_lang: str,
+    engine,
+    concurrency: int,
+    on_progress: ProgressCallback,
+    should_cancel: CancelCheck | None,
+    glossary: dict[str, str] | None,
+) -> None:
+    """批間平行翻譯（引擎宣告 chunk_concurrency > 1 時）。
+
+    串行版把前一批「譯文」尾行當脈絡，批間因此有依賴、無法平行；
+    此處改用前一批「原文」尾行——脈絡本是品質加分項（人名代詞的
+    連貫），原文同樣提供這份資訊，換得數倍的整體速度。
+
+    取消/失敗時放棄未開跑的批；已在途的請求會跑完才收工（executor
+    shutdown 語意），取消延遲最長約一批的時間。
+    """
+    contexts = [""] + [
+        "\n".join(seg.text for seg in chunk[-CONTEXT_LINES:]) for chunk in chunks[:-1]
+    ]
+    done = 0
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = {
+            pool.submit(
+                engine.translate_chunk,
+                [seg.text for seg in chunk],
+                source_lang=source_lang,
+                context=context,
+                glossary=glossary,
+            ): chunk
+            for chunk, context in zip(chunks, contexts)
+        }
+        try:
+            for future in as_completed(futures):
+                _check_cancel(should_cancel)
+                translations = future.result()  # 引擎的 TranslationError 直接外拋
+                chunk = futures[future]
+                _apply_chunk(chunk, translations)
+                done += len(chunk)
+                on_progress(
+                    "translate", done, total, translations[-1] if translations else ""
+                )
+        finally:
+            for future in futures:
+                future.cancel()
 
 
 def _passthrough_zh(
@@ -84,25 +146,42 @@ def _verify(
     should_cancel: CancelCheck | None,
     glossary: dict[str, str] | None = None,
 ) -> None:
+    """繁中保證＋規則式校驗：逐行轉台灣正體，lint 出問題的行重翻一次。
+
+    lint 規則見 lint.find_issues（殘簡、沒翻到、爆長、循環輸出、術語違規）。
+    重翻結果必須「問題變少」才採用，否則保留原結果——校驗是品質加分項，
+    不能把對的改壞。重翻有總預算，避免病態輸入把整批再翻一次。
+    """
+    from . import lint
     from .translator.base import TranslationError
-    from .zh_tw import contains_simplified, to_zh_tw
+    from .zh_tw import to_zh_tw
 
     total = len(segments)
+    budget = max(10, total // 5)  # 重翻預算：最多兩成的行
+    # 引擎不吃術語表（embedded/local）時重翻治不了術語違規，不納入 lint
+    glossary_lint = glossary if engine.name in ("claude", "claude-cli", "fallback") else None
+    prev: tuple[str, str] | None = None
     for i, seg in enumerate(segments, start=1):
         _check_cancel(should_cancel)
         text = to_zh_tw(seg.translation or seg.text)
-        if contains_simplified(text):
-            # 殘留簡體：單句重翻一次，最後仍以 to_zh_tw 結果落盤
+        issues = lint.find_issues(seg.text, text, prev=prev, glossary=glossary_lint)
+        if issues and budget > 0:
+            budget -= 1
             try:
                 retry = engine.translate_chunk(
                     [seg.text], source_lang=source_lang, glossary=glossary
                 )
-                text = to_zh_tw(retry[0])
+                retried = to_zh_tw(retry[0])
+                if len(
+                    lint.find_issues(seg.text, retried, prev=prev, glossary=glossary_lint)
+                ) < len(issues):
+                    text = retried
             except TranslationError:
                 # 校驗是品質加分項：此時整批翻譯已完成，重翻的暫時性失敗
                 # （API 斷線、額度）不能賠掉全部成果，降級保留機械轉換結果
                 pass
         seg.translation = text
+        prev = (seg.text, text)
         on_progress("verify", i, total, text)
 
 

@@ -15,6 +15,10 @@
 - **輸出**：`.zh-TW.srt` 或 `.zh-TW.vtt`；可加 `--bilingual` 輸出雙語（譯文＋原文）。
 - **燒錄**：`--burn-in` 額外輸出把字幕燒進畫面的 `.zh-TW.mp4`（需 ffmpeg 具 libass）。
 - **術語表**：YAML（`原文: 譯文`）鎖定專有名詞譯法。
+- **自動校驗**：翻譯後逐行檢查（殘留簡體、沒翻到的行、爆長輸出、循環輸出、
+  術語違規），有問題的行自動重翻一次；重翻結果必須更好才採用。
+- **平行翻譯**：Claude 系引擎批間並發（Claude API ×4、Claude CLI ×2）、
+  Ollama／自訂端點批內逐行並發 ×4（伺服器端可配 `OLLAMA_NUM_PARALLEL` 對齊）。
 - 支援影片格式：`.mp4 .mkv .mov .avi .webm .m4v .ts .flv`。
 
 ---

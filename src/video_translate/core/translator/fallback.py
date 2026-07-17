@@ -7,28 +7,10 @@ Claude 系引擎遇到無法翻譯的句子時會以原文回填（設計行為�
 
 from __future__ import annotations
 
-import re
+import threading
 
+from ..lint import looks_untranslated
 from .base import TranslationEngine, TranslationError
-
-_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
-
-
-def _looks_untranslated(line: str) -> bool:
-    """「譯文＝原文」是否真的可疑（需要備援重翻）。
-
-    純數字、極短句（OK、嗯）、人名縮寫等原文即合法譯文，送備援
-    只是浪費推論、還可能把正確結果改壞。判斷依據：
-    - 含日文假名 → 譯文不可能與原文相同，一定沒翻
-    - 拉丁字母的詞達兩個以上（一句英文）→ 視為沒翻
-    - 其他（漢字借用、數字、符號）→ 原文即譯文屬合法
-    """
-    text = line.strip()
-    if len(text) < 4:
-        return False
-    if any(0x3040 <= ord(c) <= 0x30FF for c in text):
-        return True
-    return len(_LATIN_WORD.findall(text)) >= 2
 
 
 class FallbackEngine(TranslationEngine):
@@ -38,6 +20,14 @@ class FallbackEngine(TranslationEngine):
         self._primary = primary
         self._secondary = secondary
         self._secondary_ok: bool | None = None  # 首次用到時 health check 一次
+        # pipeline 依 chunk_concurrency 平行呼叫 translate_chunk：主引擎
+        # 執行緒安全（宣告了 >1 才會平行），但備援可能是 EmbeddedEngine
+        # （llama.cpp 單一實例不可並發推論），補翻一律序列化
+        self._secondary_lock = threading.Lock()
+
+    @property
+    def chunk_concurrency(self) -> int:  # type: ignore[override]
+        return getattr(self._primary, "chunk_concurrency", 1)
 
     def translate_chunk(
         self,
@@ -53,14 +43,15 @@ class FallbackEngine(TranslationEngine):
         pending = [
             i
             for i, (src, dst) in enumerate(zip(lines, out))
-            if src == dst and _looks_untranslated(src)
+            if src == dst and looks_untranslated(src)
         ]
         if not pending or not self._secondary_available():
             return out
         try:
-            retry = self._secondary.translate_chunk(
-                [lines[i] for i in pending], source_lang=source_lang, glossary=glossary
-            )
+            with self._secondary_lock:
+                retry = self._secondary.translate_chunk(
+                    [lines[i] for i in pending], source_lang=source_lang, glossary=glossary
+                )
         except TranslationError:
             return out  # 備援也失敗：保留原文，不讓整個 chunk 掛掉
         for i, text in zip(pending, retry):

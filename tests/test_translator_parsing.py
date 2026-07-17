@@ -150,6 +150,14 @@ class TestFactory:
         engine = create_engine("claude-cli", EngineSettings())
         assert isinstance(engine, FallbackEngine)
 
+    def test_fallback_inherits_primary_chunk_concurrency(self):
+        # pipeline 依此決定平行度：包了備援不能弄丟主引擎的並發宣告
+        class _Fast(LocalEngine):
+            chunk_concurrency = 4
+
+        engine = FallbackEngine(_Fast(EngineSettings()), LocalEngine(EngineSettings()))
+        assert engine.chunk_concurrency == 4
+
     def test_local_not_wrapped(self):
         engine = create_engine("local", EngineSettings())
         assert isinstance(engine, LocalEngine)

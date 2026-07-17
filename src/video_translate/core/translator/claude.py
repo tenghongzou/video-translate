@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import anthropic
 
@@ -68,18 +69,23 @@ class ClaudeEngine(TranslationEngine):
     """Claude API 翻譯引擎（帶上下文與術語表的整批翻譯）。"""
 
     name = "claude"
+    # anthropic client 底層是 httpx，並發請求安全；批間脈絡的品質讓步
+    # 見 pipeline._translate
+    chunk_concurrency = 4
 
     def __init__(self, settings: EngineSettings) -> None:
         self._settings = settings
         self._client: anthropic.Anthropic | None = None  # lazy，首次翻譯才建
+        self._client_lock = threading.Lock()  # 平行 chunk 下首次建立防競態
 
     def _get_client(self) -> anthropic.Anthropic:
-        if self._client is None:
-            if self._settings.claude_api_key:
-                self._client = anthropic.Anthropic(api_key=self._settings.claude_api_key)
-            else:
-                self._client = anthropic.Anthropic()  # 交由 SDK 環境解析
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                if self._settings.claude_api_key:
+                    self._client = anthropic.Anthropic(api_key=self._settings.claude_api_key)
+                else:
+                    self._client = anthropic.Anthropic()  # 交由 SDK 環境解析
+            return self._client
 
     def translate_chunk(
         self,

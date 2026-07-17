@@ -14,6 +14,10 @@ class TranslationEngine(ABC):
 
     name: str = "base"
 
+    # >1 表示 translate_chunk 執行緒安全、pipeline 可同時送多批
+    # （代價：批間脈絡改用原文尾行，見 pipeline._translate）
+    chunk_concurrency: int = 1
+
     @abstractmethod
     def translate_chunk(
         self,

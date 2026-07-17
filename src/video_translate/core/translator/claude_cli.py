@@ -47,6 +47,8 @@ def parse_numbered(output: str, lines: list[str]) -> list[str]:
 
 class ClaudeCliEngine(TranslationEngine):
     name = "claude-cli"
+    # 每批一個獨立子行程，並發安全；訂閱制有速率上限，保守開 2
+    chunk_concurrency = 2
 
     def __init__(self, settings: EngineSettings) -> None:
         self._model = settings.claude_cli_model

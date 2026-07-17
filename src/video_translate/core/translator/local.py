@@ -1,12 +1,15 @@
 """本地引擎：OpenAI-compatible endpoint（Ollama / LM Studio / llama.cpp server）。
 
 Hunyuan-MT 是逐段翻譯模型，因此逐行送 request，不帶 context/glossary。
+行與行彼此獨立，批內以執行緒池並發送出（httpx.Client 執行緒安全）；
+伺服器端沒開並發（如 Ollama 的 OLLAMA_NUM_PARALLEL）時只是排隊，無害。
 """
 
 from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -15,6 +18,7 @@ from .base import TranslationEngine, TranslationError
 
 _TIMEOUT = 120.0
 _MAX_RETRIES = 2  # 失敗後再試 2 次，退避 1s / 2s
+_LINE_CONCURRENCY = 4  # 批內並發行數（對齊 Ollama 預設的 NUM_PARALLEL）
 
 # Hunyuan-MT 官方逐段翻譯 prompt
 _PROMPT_TEMPLATE = (
@@ -81,8 +85,12 @@ class LocalEngine(TranslationEngine):
         context: str = "",
         glossary: dict[str, str] | None = None,
     ) -> list[str]:
-        # 逐段模型：一行一個 request；context/glossary 保留於介面但不使用
-        return [self._translate_line(line) for line in lines]
+        # 逐段模型：一行一個 request；context/glossary 保留於介面但不使用。
+        # 行間獨立故並發送出；map 保序，任一行的 TranslationError 直接外拋
+        if len(lines) <= 1:
+            return [self._translate_line(line) for line in lines]
+        with ThreadPoolExecutor(max_workers=min(_LINE_CONCURRENCY, len(lines))) as pool:
+            return list(pool.map(self._translate_line, lines))
 
     def _translate_line(self, line: str) -> str:
         payload = {

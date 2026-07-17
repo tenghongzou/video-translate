@@ -83,7 +83,18 @@ def test_malformed_response_retries(monkeypatch) -> None:
     assert len(attempts) == 3
 
 
-def test_health_check_ok_when_model_listed() -> None:
+def test_translate_chunk_parallel_preserves_order() -> None:
+    """批內並發送出（執行緒池）仍須依輸入順序回傳譯文。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        # prompt 尾端是原文行（build_prompt 的 {text}）
+        source = payload["messages"][0]["content"].rsplit("\n\n", 1)[1]
+        return _chat_response(f"譯{source}")
+
+    lines = [f"第{i}句原文內容" for i in range(10)]
+    out = _engine(handler).translate_chunk(lines, source_lang="ja")
+    assert out == [f"譯{line}" for line in lines]
     model = EngineSettings().local_model
 
     def handler(request: httpx.Request) -> httpx.Response:
