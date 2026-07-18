@@ -1075,6 +1075,38 @@ def test_batch_options_skip_jobs_started_during_dialog(
     qapp.processEvents()
 
 
+def test_queue_row_labels_do_not_feed_layout_width(
+    qapp, temp_settings, fake_keyring, paused_worker
+) -> None:
+    """省略型 label 的鐵律：文字寬度不得回饋版面（水平 Ignored），
+    側欄也不得有水平捲軸——否則省略重算（resizeEvent 內 setText）會與
+    捲軸出現/消失互相追逐，同步重排直接堆疊溢位（0xC00000FD，
+    crash dump 實證兩次：wordWrap 與最小寬回饋各一）。"""
+    from PySide6.QtWidgets import QSizePolicy
+
+    from video_translate.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    window._model.add_jobs([Job(video_path=Path("很長的檔名" * 20 + ".mp4"))])
+    qapp.processEvents()
+
+    row = window._job_list._rows[0]
+    for label in (row._name_label, row._stage_label):
+        assert label.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Ignored
+    from PySide6.QtCore import Qt as _Qt
+
+    assert (
+        window._job_list.horizontalScrollBarPolicy()
+        == _Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    )
+
+    window._confirm_close = lambda: True
+    window.close()
+    qapp.processEvents()
+
+
 def test_cancel_all_marks_queued_cancelled(qapp, temp_settings, fake_keyring) -> None:
     from video_translate.app.main_window import MainWindow
 

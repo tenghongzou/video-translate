@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -24,6 +25,18 @@ from video_translate.app import icons, theme, tokens, widgets
 from video_translate.app.dialogs import SubtitlePreviewDialog
 from video_translate.app.job_model import STATUS_LABELS, JobQueueModel
 from video_translate.core import subtitle
+
+
+def _ignore_width(label: QLabel) -> None:
+    """讓 label 的文字寬度不參與版面計算（版面配多寬就多寬）。
+
+    省略型 label 的鐵律：文字是版面的「輸出」不是「輸入」——
+    否則 setText（省略重算）→ 最小寬變動 → 版面重排 → resizeEvent →
+    再 setText 的回饋圈，遇上捲軸出現/消失就振盪成堆疊溢位。
+    """
+    policy = label.sizePolicy()
+    policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+    label.setSizePolicy(policy)
 
 
 class JobRowWidget(QFrame):
@@ -50,6 +63,11 @@ class JobRowWidget(QFrame):
         top = QHBoxLayout()
         self._name_label = QLabel(self)
         tokens.apply_type(self._name_label, tokens.HEADLINE)
+        # 寬度策略 Ignored：省略字串在 resizeEvent 重算（setText），若文字
+        # 寬度回饋成版面最小寬，會與捲軸出現/消失互相追逐成無窮遞迴
+        # （堆疊溢位 0xC00000FD，crash dump 循環裡的 totalMinimumSize/
+        # setMinimumSize 即此回饋）。label 寬度一律由版面配給、文字只出不進。
+        _ignore_width(self._name_label)
         top.addWidget(self._name_label, 1)
         self._status_label = QLabel(self)
         # 狀態標籤帶百分比（「處理中 45%」），等寬數字避免右緣抽動
@@ -104,6 +122,7 @@ class JobRowWidget(QFrame):
         self._stage_label = QLabel(self)
         # 階段文字帶 k/n 與剩餘時間（「42/120 句 · 約剩 3 分鐘」），套等寬數字
         tokens.apply_type(self._stage_label, tokens.FOOTNOTE, tabular=True)
+        _ignore_width(self._stage_label)  # 同 name label：寬度只出不進
         layout.addWidget(self._stage_label)
 
         self.refresh()
@@ -205,17 +224,17 @@ class JobRowWidget(QFrame):
         """名稱標籤超長時中段截斷（…）；resizeEvent 時重算。"""
         metrics = self._name_label.fontMetrics()
         width = max(self._name_label.width(), 0)
-        self._name_label.setText(
-            metrics.elidedText(self._full_name, Qt.TextElideMode.ElideMiddle, width)
-        )
+        elided = metrics.elidedText(self._full_name, Qt.TextElideMode.ElideMiddle, width)
+        if elided != self._name_label.text():  # 沒變就不 setText，少一次重排
+            self._name_label.setText(elided)
 
     def _update_stage_elide(self) -> None:
         """狀態/錯誤訊息單行尾端截斷（…）；resizeEvent 時重算。"""
         metrics = self._stage_label.fontMetrics()
         width = max(self._stage_label.width(), 0)
-        self._stage_label.setText(
-            metrics.elidedText(self._stage_full, Qt.TextElideMode.ElideRight, width)
-        )
+        elided = metrics.elidedText(self._stage_full, Qt.TextElideMode.ElideRight, width)
+        if elided != self._stage_label.text():
+            self._stage_label.setText(elided)
 
     def resizeEvent(self, event) -> None:  # noqa: ANN001
         super().resizeEvent(event)
@@ -263,6 +282,10 @@ class JobListPanel(QScrollArea):
 
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        # 側欄固定寬（SIZE_SIDEBAR），水平捲軸沒有存在意義；禁用同時
+        # 斬斷「內容最小寬 → 水平捲軸 → 視口高 → 垂直捲軸 → 內容寬」
+        # 的振盪路徑（見 _ignore_width 的說明）
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # 捲動容器本身不收 Tab 焦點（空殼落點對鍵盤/VoiceOver 無意義，列自己可聚焦）
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # 背景透明：讓 tokens 的視窗底色透上來，而不是 palette(window)
