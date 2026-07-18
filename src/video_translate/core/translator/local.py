@@ -20,11 +20,16 @@ _TIMEOUT = 120.0
 _MAX_RETRIES = 2  # 失敗後再試 2 次，退避 1s / 2s
 _LINE_CONCURRENCY = 4  # 批內並發行數（對齊 Ollama 預設的 NUM_PARALLEL）
 
-# Hunyuan-MT 官方逐段翻譯 prompt
-_PROMPT_TEMPLATE = (
-    "Translate the following segment into Traditional Chinese (Taiwan), "
-    "without additional explanation.\n\n{text}"
-)
+# Hunyuan-MT 官方逐段翻譯 prompt。官方分兩個模板：語言對含中文用中文模板，
+# 不含中文才用英文模板（"Translate the following segment into ..."）。
+# 目標是繁中，須用中文模板；台灣用語不靠 prompt 硬求，verify 階段的
+# to_zh_tw 會統一處理
+_PROMPT_TEMPLATE = "把下面的文本翻译成繁體中文，不要额外解释。\n\n{text}"
+
+# Hunyuan-MT 官方建議推論參數（embedded.py 共用）。top_k/repeat_penalty
+# 非 OpenAI 標準欄位：llama.cpp server / LM Studio 認得，Ollama 的
+# OpenAI 相容層會忽略未知欄位，無害
+SAMPLING = {"temperature": 0.7, "top_k": 20, "top_p": 0.6, "repeat_penalty": 1.05}
 
 # 模型偶爾會加的前綴（如「翻譯：」）
 _PREFIX_RE = re.compile(r"^(?:翻譯|譯文|翻译|译文|Translation)\s*[:：]\s*")
@@ -96,6 +101,7 @@ class LocalEngine(TranslationEngine):
         payload = {
             "model": self._settings.local_model,
             "messages": [{"role": "user", "content": build_prompt(line)}],
+            **SAMPLING,
         }
         last_error: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):

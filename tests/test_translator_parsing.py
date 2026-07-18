@@ -27,11 +27,9 @@ from video_translate.core.types import EngineSettings
 
 class TestLocalBuildPrompt:
     def test_official_instruction(self):
+        # 官方模板：語言對含中文須用中文模板（英文模板是給不含中文的語言對）
         prompt = build_prompt("こんにちは")
-        assert prompt == (
-            "Translate the following segment into Traditional Chinese (Taiwan), "
-            "without additional explanation.\n\nこんにちは"
-        )
+        assert prompt == "把下面的文本翻译成繁體中文，不要额外解释。\n\nこんにちは"
 
 
 class TestLocalCleanResponse:

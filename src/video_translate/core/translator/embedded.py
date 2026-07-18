@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from ..types import EngineSettings
 from .base import TranslationEngine, TranslationError
+from .local import SAMPLING as _SAMPLING
 from .local import build_prompt, sanitize_translation
 
-# Hunyuan-MT 官方建議推論參數
-_SAMPLING = {"temperature": 0.7, "top_k": 20, "top_p": 0.6, "repeat_penalty": 1.05}
 _N_CTX = 2048
 
 
