@@ -63,6 +63,27 @@ def test_full_progress_differs_from_zero(base) -> None:
     assert dock.render_progress(base, 1.0).toImage() != dock.render_progress(base, 0.0).toImage()
 
 
+def test_track_border_is_actually_visible(base) -> None:
+    """輪廓必須真的畫得出來。
+
+    回歸：邊框色原本寫成 "#0000005D"，但 Qt 把 8 碼十六進位讀成
+    #AARRGGBB——alpha 變 0，輪廓整條隱形，註解宣稱的對比保證是假的。
+    """
+    assert 0 < dock.BORDER_ALPHA < 255
+    border = QColor(0, 0, 0)
+    border.setAlpha(dock.BORDER_ALPHA)
+    assert border.alpha() == dock.BORDER_ALPHA
+
+    # 白軌道邊緣應出現介於白與底圖之間的暗色像素（＝輪廓真的畫上去了）
+    image = dock.render_progress(base, 0.0).toImage()
+    row = int(image.height() * (1 - _BOTTOM_MARGIN_APPROX))
+    lightness = [QColor(image.pixel(x, row)).lightness() for x in range(image.width())]
+    assert min(lightness) < 200, "軌道邊緣沒有比白色更暗的輪廓像素"
+
+
+_BOTTOM_MARGIN_APPROX = 0.18 + 0.085 / 2  # 進度條的垂直中線附近
+
+
 def test_progress_is_monotonic_in_filled_pixels(base) -> None:
     """填色長度隨進度單調成長——「有進度時像素確實改變」的實質版本。"""
     fill = QColor(dock.FILL_COLOR).rgb()
