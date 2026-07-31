@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtGui import QColor, QFont, QGuiApplication
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
@@ -139,6 +139,20 @@ def is_dark() -> bool:
 def color(name: str) -> str:
     """依目前主題取 token 色值（未知名稱直接 KeyError，寫錯早點炸）。"""
     return (_DARK if is_dark() else _LIGHT)[name]
+
+
+def qcolor(name: str) -> QColor:
+    """依目前主題取 token 色值並轉成 QColor（含 rgba() 的 alpha）。
+
+    自繪元件要的是 QColor 不是 CSS 字串；alpha 也得跟著 token 走，
+    否則深淺兩套的濃度差（如 accent-tint 0.10／0.14）會在自繪處被抹平。
+    """
+    css = color(name)
+    if css.startswith("#"):
+        return QColor(css)
+    parts = css.removeprefix("rgba(").removesuffix(")").split(",")
+    r, g, b = (int(p.strip()) for p in parts[:3])
+    return QColor(r, g, b, round(float(parts[3].strip()) * 255))
 
 
 def themed_color(name: str, dark: bool) -> str:

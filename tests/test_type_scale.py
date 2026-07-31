@@ -25,11 +25,6 @@ from video_translate.app import tokens  # noqa: E402
 _TNUM = QFont.Tag("tnum")
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
-
 # ---- 六級字階：值符合規格 ----
 
 

@@ -20,14 +20,8 @@ from PySide6.QtCore import QEasingCurve, QMimeData, QPoint, Qt, QUrl  # noqa: E4
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
-from conftest import spin_until  # noqa: E402
+from conftest import spin_for, spin_until  # noqa: E402
 from video_translate.app import motion, tokens, widgets  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
-
 
 # QDrag*Event 只存 QMimeData 的指標、不持有所有權——Python 端沒留活口的話
 # 事件送到 handler 時 mime 已被回收，讀 mimeData() 直接 segfault
@@ -85,6 +79,16 @@ def test_animator_rejects_durations_over_cap(qapp) -> None:
         motion.animator(widget, b"windowOpacity", duration=0)
 
 
+def test_glide_reports_whether_it_started(qapp) -> None:
+    """沒有可動的距離時 finished 不會發射——呼叫端得知道，才能自己補終態。"""
+    widget = QWidget()
+    widget.setWindowOpacity(0.0)
+    anim = motion.animator(widget, b"windowOpacity", duration=motion.DURATION_FAST)
+    assert motion.glide(anim, 0.0, 1.0) is True
+    assert motion.glide(anim, 0.5, 0.5) is False
+    assert anim.state() != anim.State.Running, "同值呼叫要停掉還在跑的舊動畫"
+
+
 def test_glide_converges_to_target(qapp) -> None:
     widget = QWidget()
     widget.setWindowOpacity(0.0)
@@ -116,7 +120,8 @@ def test_rejected_drag_does_not_trigger_transition(qapp) -> None:
 
     zone = DropZone()
     zone.dragEnterEvent(_drag_event(QDragEnterEvent, "/v/notes.txt"))
-    spin_until(qapp, lambda: True, what="事件處理完")
+    # 給足超過一次過渡的時間，確認它真的從頭到尾沒動過
+    spin_for(qapp, motion.DURATION_TRANSITION / 1000 * 2)
     assert zone.hover_progress() == 0.0
 
 
@@ -179,6 +184,31 @@ def test_slim_bar_error_state_still_turns_red(qapp) -> None:
     assert QColor(tokens.color("status-error")).name() in fill_colours()
 
 
+def test_download_failure_still_paints_red(qapp) -> None:
+    """SetupCard 的失敗路徑：show_failure() 會重設同一個範圍，
+    顯示值不得被歸零——否則長度 0，錯誤紅整條畫不出來。"""
+    from video_translate.app.setup_card import SetupCard
+
+    card = SetupCard()
+    card.resize(300, 120)
+    card.show_progress("下載中 1.2 GB / 4.3 GB", 60)
+    spin_until(
+        qapp, lambda: card._progress.display_value() > 0, what="下載進度插值開始"
+    )
+    settled = card._progress.display_value()
+
+    card.show_failure("下載失敗")
+    assert card._progress.display_value() == pytest.approx(settled), "重設同範圍不得歸零"
+
+    image = card._progress.grab().toImage()
+    colours = {
+        QColor(image.pixel(x, y)).name()
+        for x in range(image.width())
+        for y in range(image.height())
+    }
+    assert QColor(tokens.color("status-error")).name() in colours
+
+
 def test_indeterminate_bar_unaffected_by_interpolation(qapp) -> None:
     """setRange(0, 0) 的滑動片段模式不吃數值插值，切換模式不留殘值。"""
     bar = widgets.SlimProgressBar()
@@ -226,6 +256,13 @@ def test_sidebar_slides_out_and_back_to_correct_widths(qapp, tmp_path, monkeypat
 
     window._toggle_sidebar()
     spin_until(qapp, lambda: sidebar.width() == main_window._SIDEBAR_WIDTH, what="側欄再次滑出")
+
+    # 滑出才剛開始就切回來：沒有可動的距離，仍必須真的隱藏（不是停在 0 寬的空殼）
+    window._toggle_sidebar()
+    spin_until(qapp, lambda: sidebar.isHidden(), what="第二次收合")
+    window._toggle_sidebar()
+    window._toggle_sidebar()  # 不給動畫推進的機會就切回
+    spin_until(qapp, lambda: sidebar.isHidden(), what="立刻反悔後仍收合")
 
     window._confirm_close = lambda: True
     window.close()

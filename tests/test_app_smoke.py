@@ -37,14 +37,6 @@ class FakeKeyring:
         del self.store[(service, name)]
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance() or QApplication([])
-    yield app
-
-
 @pytest.fixture(autouse=True)
 def no_model_download(monkeypatch, tmp_path):
     """煙霧測試不碰網路也不碰真實資料目錄。

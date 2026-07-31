@@ -13,6 +13,29 @@ from typing import Callable
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """全測試共用一個 QApplication（Qt 本來就只允許一個）。"""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def spin_for(qapp, seconds: float) -> None:
+    """轉滿一段時間——用於證明「某件事不該發生」（動畫沒被觸發）。
+
+    這種斷言不能用 spin_until：一個永遠成立的述詞會立刻返回，
+    分不出「沒有動畫」與「動畫還沒跑第一格」。
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+
 
 def spin_until(
     qapp, predicate: Callable[[], bool], *, timeout: float = 2.0, what: str = "動效收斂"

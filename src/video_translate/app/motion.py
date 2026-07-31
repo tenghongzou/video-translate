@@ -42,11 +42,21 @@ def animator(target: QObject, property_name: bytes, *, duration: int) -> QProper
     return animation
 
 
-def glide(animation: QPropertyAnimation, start, end) -> None:  # noqa: ANN001
-    """從 start 平滑推進到 end；已在終點就不重啟（免得原地空轉）。"""
-    if start == end:
-        return
+def glide(animation: QPropertyAnimation, start, end) -> bool:  # noqa: ANN001
+    """從 start 平滑推進到 end，回傳「是否真的啟動了動畫」。
+
+    先 stop() 再判斷是否要重啟：若上一段動畫還在跑而新目標剛好等於當下
+    的值，直接 return 會讓舊動畫繼續衝向舊終點——切過去又切回來時，
+    使用者會看到面板先跑完再瞬間跳回。
+
+    回傳值是契約的一部分：沒有可動的距離時 finished 永遠不會發射，
+    把收尾動作掛在 finished 上的呼叫端必須自己補上終態，否則會卡在
+    半路（例如側欄停在 0 寬卻沒真的隱藏）。
+    """
     animation.stop()
+    if start == end:
+        return False
     animation.setStartValue(start)
     animation.setEndValue(end)
     animation.start()
+    return True
