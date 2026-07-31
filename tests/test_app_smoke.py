@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -53,14 +54,19 @@ def no_model_download(monkeypatch, tmp_path):
       GPU 初始化數秒），worker 超過 closeEvent 的 wait 上限 →
       視窗銷毀後 QThread 仍在跑 → 直譯器關閉時 0xC0000409。
       假身停在 running 直到取消，場景斷言穩定、關窗即收。
+    - 磁碟可用空間固定給足：歡迎頁的空間不足檢查會停用「下載並開始
+      使用」，讀真實磁碟會讓測試在快滿的開發機上莫名轉紅。
     """
-    from video_translate.app import queue_store
+    from video_translate.app import main_window, queue_store
     from video_translate.core import asr, model_store, pipeline
     from video_translate.core.types import JobCancelled
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
     monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
     monkeypatch.setattr(queue_store, "pending_path", lambda: tmp_path / "pending_queue.json")
+    monkeypatch.setattr(
+        main_window.shutil, "disk_usage", lambda path: SimpleNamespace(free=10**12)
+    )
 
     def _blocking_run(job, settings, on_progress, should_cancel=None):  # noqa: ANN001, ANN202
         while should_cancel is not None and not should_cancel():
@@ -809,6 +815,26 @@ def test_first_run_welcome_flow(qapp, temp_settings, fake_keyring, monkeypatch) 
     assert window._setup_card.isHidden()
     window.close()
     qapp.processEvents()
+
+
+def test_welcome_stage_blocks_download_when_disk_is_short(qapp) -> None:
+    """磁碟空間不足 → 說明原因並擋下下載（4.3 GB 下載到一半塞爆磁碟不可接受）。
+
+    煙霧測試的 fixture 把可用空間固定給足，這條直接餵值把該分支守住。
+    """
+    from video_translate.app.scenes import WelcomeStage
+
+    needed = 4_300_000_000
+    stage = WelcomeStage()
+
+    stage.set_requirements(needed, free_bytes=needed * 3)
+    assert stage._start_button.isEnabled()
+    assert "磁碟可用空間" in stage._disk_label.text()
+
+    # 預估值要再留 10% 緩衝：剛好等於需求量也算不足
+    stage.set_requirements(needed, free_bytes=needed)
+    assert not stage._start_button.isEnabled()
+    assert "磁碟空間不足" in stage._disk_label.text()
 
 
 def test_lang_switch_from_zh_reruns_health_check(
