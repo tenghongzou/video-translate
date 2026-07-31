@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -107,11 +107,15 @@ class RingProgress(QWidget):
     """環形進度（0–100）：處理中場景的視覺主角，中央顯示百分比。"""
 
     _THICKNESS = 6
+    # 環徑固定：中央百分比綁在字階 Title 上，直徑不能單獨調（會蓋不住文字）
+    _DIAMETER = 96
 
-    def __init__(self, diameter: int = 96, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(diameter, diameter)
+        self.setFixedSize(self._DIAMETER, self._DIAMETER)
         self._percent = 0
+        # 中央百分比：字階 Title＋等寬數字（0→100 推進時數字不左右晃）
+        tokens.apply_type(self, tokens.TITLE, tabular=True)
 
     def set_percent(self, percent: int) -> None:
         percent = max(0, min(100, percent))
@@ -141,10 +145,7 @@ class RingProgress(QWidget):
             # 12 點鐘方向起、順時針（Qt 角度單位是 1/16 度，逆時針為正）
             painter.drawArc(rect, 90 * 16, -int(self._percent / 100 * 360 * 16))
 
-        font = QFont(self.font())
-        font.setPointSize(max(12, self.height() // 5))
-        font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(font)
+        painter.setFont(self.font())
         painter.setPen(QColor(tokens.color("text-primary")))
         painter.drawText(
             self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self._percent}%"
@@ -214,6 +215,7 @@ class InlineBanner(QFrame):
 
         self._message_label = QLabel(message, self)
         self._message_label.setWordWrap(True)
+        tokens.apply_type(self._message_label, tokens.BODY)
         layout.addWidget(self._message_label, 1)
 
         self._close_button = QToolButton(self)

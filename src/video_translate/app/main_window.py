@@ -151,6 +151,8 @@ class MainWindow(QMainWindow):
         queue_bar.setContentsMargins(0, 0, 0, 0)
         queue_bar.setSpacing(8)
         self._queue_count_label = QLabel("", self._queue_header)
+        # 側欄標頭：件數會隨佇列增減跳動，套等寬數字
+        tokens.apply_type(self._queue_count_label, tokens.CALLOUT, tabular=True)
         queue_bar.addWidget(self._queue_count_label, 1)
         self._cancel_all_button = QPushButton("全部取消", self._queue_header)
         self._cancel_all_button.setAccessibleName("取消全部工作")
@@ -264,6 +266,7 @@ class MainWindow(QMainWindow):
         self._set_engine_dot("checking", "檢查引擎狀態…")
         bar.addWidget(self._engine_dot)
         self._health_label = QLabel("", parent)
+        tokens.apply_type(self._health_label, tokens.FOOTNOTE)
         self._health_label.setStyleSheet(f"color: {theme.secondary_text_color()};")
         bar.addWidget(self._health_label)
 

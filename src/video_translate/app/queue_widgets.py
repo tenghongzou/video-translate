@@ -49,9 +49,11 @@ class JobRowWidget(QFrame):
 
         top = QHBoxLayout()
         self._name_label = QLabel(self)
-        self._name_label.setStyleSheet("font-weight: bold;")
+        tokens.apply_type(self._name_label, tokens.HEADLINE)
         top.addWidget(self._name_label, 1)
         self._status_label = QLabel(self)
+        # 狀態標籤帶百分比（「處理中 45%」），等寬數字避免右緣抽動
+        tokens.apply_type(self._status_label, tokens.CALLOUT, tabular=True)
         top.addWidget(self._status_label, 0)
 
         # 移除/取消/重試改 icon 按鈕（28×28 命中區、tooltip＋accessibleName 帶檔名，
@@ -96,6 +98,8 @@ class JobRowWidget(QFrame):
 
         self._stage_label = QLabel(self)
         self._stage_label.setWordWrap(True)  # 錯誤訊息可能很長，允許換行
+        # 階段文字帶 k/n 與剩餘時間（「42/120 句 · 約剩 3 分鐘」），套等寬數字
+        tokens.apply_type(self._stage_label, tokens.FOOTNOTE, tabular=True)
         layout.addWidget(self._stage_label)
 
         self.refresh()
@@ -136,9 +140,8 @@ class JobRowWidget(QFrame):
             # 進度百分比併入狀態標籤（macOS 進度條不渲染內嵌文字）
             status_text = f"{status_text} {item.percent}%"
         self._status_label.setText(status_text)
-        self._status_label.setStyleSheet(
-            f"color: {theme.status_color(item.status)}; font-weight: bold;"
-        )
+        # 只換顏色——字級／字重由字階（Callout）在 __init__ 決定
+        self._status_label.setStyleSheet(f"color: {theme.status_color(item.status)};")
 
         self._progress_bar.setValue(item.percent)
         # 非 running 不掛 0%/100% 空條（等待、錯誤、完成卡片都不需要）

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from video_translate.app import theme
+from video_translate.app import theme, tokens
 from video_translate.app.constants import LANG_OPTIONS
 from video_translate.core.types import Job
 
@@ -46,10 +46,13 @@ class SubtitlePreviewDialog(QDialog):
         secondary = theme.secondary_text_color()
         for start, text in cues:
             time_label = QLabel(start, container)
+            # 時間碼逐句對齊靠等寬數字（各句位數相同，欄位才切齊）
+            tokens.apply_type(time_label, tokens.CAPTION, tabular=True)
             time_label.setStyleSheet(f"color: {secondary};")
             rows.addWidget(time_label)
             text_label = QLabel(text, container)
             text_label.setWordWrap(True)
+            tokens.apply_type(text_label, tokens.BODY)
             text_label.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
             )
@@ -60,6 +63,7 @@ class SubtitlePreviewDialog(QDialog):
 
         note = QLabel(f"僅顯示前 {len(cues)} 句——完整字幕請用「在資料夾顯示」開啟檔案", self)
         note.setWordWrap(True)
+        tokens.apply_type(note, tokens.FOOTNOTE)
         note.setStyleSheet(f"color: {secondary};")
         root.addWidget(note)
 
@@ -110,6 +114,7 @@ class BatchOptionsDialog(QDialog):
 
         note = QLabel("只影響這批仍在等待中的影片；已開始處理的不受影響。", self)
         note.setWordWrap(True)
+        tokens.apply_type(note, tokens.FOOTNOTE)
         note.setStyleSheet(f"color: {theme.secondary_text_color()};")
         root.addWidget(note)
 

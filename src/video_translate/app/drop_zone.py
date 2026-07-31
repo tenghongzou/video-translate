@@ -12,7 +12,6 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QFocusEvent,
-    QFont,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -83,20 +82,16 @@ class DropZone(QWidget):
         self._icon.setFixedSize(32, 32)
         layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        # 主標／次標拆兩個 QLabel（字級用 pt，跟隨系統 DPI）
+        # 主標／次標拆兩個 QLabel；字級一律走字階（空投遞標題與其他場景標題同級）
         self._title_label = QLabel("拖放影片到這裡（支援多檔）", self)
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_font = QFont(self._title_label.font())
-        title_font.setPointSize(16)
-        self._title_label.setFont(title_font)
+        tokens.apply_type(self._title_label, tokens.TITLE)
         self._title_label.setStyleSheet("color: palette(text); background: transparent;")
         layout.addWidget(self._title_label)
 
         self._subtitle_label = QLabel(_SUBTITLE_TEXT, self)
         self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        subtitle_font = QFont(self._subtitle_label.font())
-        subtitle_font.setPointSize(13)  # macOS 72dpi 下等效 13px
-        self._subtitle_label.setFont(subtitle_font)
+        tokens.apply_type(self._subtitle_label, tokens.BODY)
         layout.addWidget(self._subtitle_label)
 
         layout.addStretch(1)
