@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Property, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -19,11 +19,20 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QFileDialog, QLabel, QVBoxLayout, QWidget
 
-from video_translate.app import icons, theme, tokens
+from video_translate.app import icons, motion, theme, tokens
 from video_translate.core.types import VIDEO_EXTENSIONS
 
 # 拒絕提示顯示秒數（拖入非影片檔時的次標訊息）
 _HINT_TIMEOUT_MS = 4000
+
+# 圖示常態尺寸與 drag-over 時的放大倍率；標籤佔位取放大後的尺寸，
+# 放大才不會把版面撐開（懸停時整塊往外跳比不動還糟）
+_ICON_SIZE = 32
+_ICON_HOVER_SCALE = 1.05
+_ICON_BOX = round(_ICON_SIZE * _ICON_HOVER_SCALE)
+
+# drag-over 底色的最終不透明度（≈ tokens 的 accent-tint 濃度）
+_TINT_ALPHA = 26
 
 _SUBTITLE_TEXT = "或點擊選擇檔案（⌘O）"
 _REJECT_HINT = "只能加入影片檔（mp4、mkv、mov 等）"
@@ -41,6 +50,16 @@ def _secondary_text_color() -> str:
 
 def _accent_color() -> QColor:
     return QColor(tokens.color("accent"))
+
+
+def _blend(start: QColor, end: QColor, ratio: float) -> QColor:
+    """兩色線性內插（drag-over 過渡中的邊框色）。"""
+    return QColor(
+        *(
+            round(a + (b - a) * ratio)
+            for a, b in zip(start.getRgb()[:3], end.getRgb()[:3])
+        )
+    )
 
 
 def _extract_video_paths(mime) -> list[Path]:
@@ -72,6 +91,13 @@ class DropZone(QWidget):
         self.setAccessibleName("加入影片")
         self.setAccessibleDescription("拖放影片檔到這裡，或按 Enter 選擇檔案")
         self._active = False
+        # drag-over 過渡的進度 0→1：邊框、底色與圖示尺寸都由它插值出來，
+        # 一個值驅動三個視覺變化，不會各動各的
+        self._hover = 0.0
+        self._icon_key: tuple[str, int] | None = None  # 目前圖示的（色, 尺寸）
+        self._hover_animation = motion.animator(
+            self, b"hoverProgress", duration=motion.DURATION_TRANSITION
+        )
 
         layout = QVBoxLayout(self)
         layout.setSpacing(6)
@@ -79,7 +105,8 @@ class DropZone(QWidget):
 
         # 影片圖示：常態跟隨次要文字色，drag-over / 聚焦時換主題色
         self._icon = QLabel(self)
-        self._icon.setFixedSize(32, 32)
+        self._icon.setFixedSize(_ICON_BOX, _ICON_BOX)
+        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # 主標／次標拆兩個 QLabel；字級一律走字階（空投遞標題與其他場景標題同級）
@@ -167,8 +194,20 @@ class DropZone(QWidget):
     def _set_active(self, active: bool) -> None:
         if self._active != active:
             self._active = active
-            self._update_icon()
-            self.update()
+            motion.glide(self._hover_animation, self._hover, 1.0 if active else 0.0)
+
+    # ---- drag-over 過渡（0＝常態、1＝完全懸停）----
+
+    def hover_progress(self) -> float:
+        return self._hover
+
+    def _set_hover_progress(self, value: float) -> None:
+        self._hover = value
+        self._update_icon()
+        self.update()
+
+    # 動畫要寫的 Qt 屬性（動畫本身由 motion 工廠產生）
+    hoverProgress = Property(float, hover_progress, _set_hover_progress)
 
     def _apply_palette(self) -> None:
         """依目前主題重染次標與圖示（初始化與主題切換時呼叫）。"""
@@ -191,9 +230,14 @@ class DropZone(QWidget):
         )
 
     def _update_icon(self) -> None:
-        """圖示顏色：drag-over / 聚焦時用主題色，常態跟隨次要文字色。"""
+        """圖示顏色：drag-over / 聚焦時用主題色，常態跟隨次要文字色；
+        尺寸隨 drag-over 進度放大到 1.05 倍（同像素尺寸不重畫）。"""
         color = tokens.color("accent") if (self._active or self.hasFocus()) else _secondary_text_color()
-        self._icon.setPixmap(icons.pixmap("film", color, 32))
+        size = round(_ICON_SIZE * (1 + (_ICON_HOVER_SCALE - 1) * self._hover))
+        if (color, size) == self._icon_key:
+            return  # 過渡每幀都會進來，同一張圖不重設（免得每幀觸發重排）
+        self._icon_key = (color, size)
+        self._icon.setPixmap(icons.pixmap("film", color, size))
 
     def focusInEvent(self, event: QFocusEvent) -> None:
         self._update_icon()
@@ -208,13 +252,16 @@ class DropZone(QWidget):
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self._active:
-            # drag-over：主題色 + 加粗到 3px（不只靠顏色區分）
-            pen = QPen(_accent_color())
-            pen.setWidth(3)
-            pen.setStyle(Qt.PenStyle.DashLine)
+        if self._hover > 0:
+            # drag-over：虛線淡出成 accent 實線 2px、底色染上 accent-tint。
+            # 線型不能插值，過半才切實線——單一切換點比抖動的虛實交替乾淨
+            pen = QPen(_blend(QColor(_border_color()), _accent_color(), self._hover))
+            pen.setWidth(2)
+            pen.setStyle(
+                Qt.PenStyle.SolidLine if self._hover >= 0.5 else Qt.PenStyle.DashLine
+            )
             fill = _accent_color()
-            fill.setAlpha(20)
+            fill.setAlpha(round(_TINT_ALPHA * self._hover))
             painter.setBrush(fill)
         elif self.hasFocus():
             # 鍵盤聚焦：實線 focus ring（主題色）

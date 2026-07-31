@@ -15,6 +15,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QSettings  # noqa: E402
 
+from conftest import spin_until  # noqa: E402
 from video_translate.core.types import EngineSettings, Job  # noqa: E402
 
 
@@ -549,9 +550,11 @@ def test_queue_sidebar_visibility_rules(qapp, temp_settings, fake_keyring, pause
     assert window._job_list.isVisible()
 
     window._toggle_sidebar()
-    qapp.processEvents()
-    assert not window._sidebar.isVisible()  # 手動收起
+    # 收合是滑動的，斷言終態前先讓動效跑完（意圖與偏好則是立刻生效）
+    assert not window._sidebar_action.isChecked()
     assert str(window._settings_store.value("sidebar")) == "hidden"  # 偏好持久化
+    spin_until(qapp, lambda: not window._sidebar.isVisible(), what="側欄收合完成")
+    assert not window._sidebar.isVisible()  # 手動收起
 
     window._model.set_status(ids[0], "error", error_message="boom")
     qapp.processEvents()

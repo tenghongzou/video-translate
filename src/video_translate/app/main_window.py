@@ -38,7 +38,16 @@ except ImportError:  # pragma: no cover - 版本差異防護
 
 import shutil
 
-from video_translate.app import icons, queue_store, scenes, settings_dialog, theme, tokens, widgets
+from video_translate.app import (
+    icons,
+    motion,
+    queue_store,
+    scenes,
+    settings_dialog,
+    theme,
+    tokens,
+    widgets,
+)
 from video_translate.core import asr, model_store
 from video_translate.app.batch_bar import BatchBarController
 from video_translate.app.constants import LANG_OPTIONS, WINDOW_TITLE
@@ -139,6 +148,13 @@ class MainWindow(QMainWindow):
         self._sidebar = QFrame(central)
         self._sidebar.setObjectName("queueSidebar")
         self._sidebar.setFixedWidth(_SIDEBAR_WIDTH)
+        self._sidebar_shown = False  # 意圖（動畫期間與 isVisible() 不一致）
+        self._sidebar_animation = motion.animator(
+            self._sidebar, b"maximumWidth", duration=motion.DURATION_SLIDE
+        )
+        # 寬度動畫只推 maximumWidth；min 跟著推，滑動中版面才不會回彈
+        self._sidebar_animation.valueChanged.connect(self._sidebar.setMinimumWidth)
+        self._sidebar_animation.finished.connect(self._on_sidebar_slide_finished)
         self._sidebar.setStyleSheet(
             "#queueSidebar { border: none; border-left: 1px solid palette(midlight); }"
         )
@@ -467,12 +483,36 @@ class MainWindow(QMainWindow):
 
     def _update_sidebar(self, items) -> None:  # noqa: ANN001
         visible = self._sidebar_should_show(items)
-        self._sidebar.setVisible(visible)
+        self._set_sidebar_visible(visible)
         self._sidebar_action.setChecked(visible)
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        """側欄滑出／收合（寬度動畫）。
+
+        `_sidebar_shown` 是「意圖」而非當下的 isVisible()——收合期間側欄
+        還在畫面上滑動，拿 isVisible() 判斷會在動畫中途讀到相反的答案。
+        每次 model 變動都會進來，意圖沒變就不重啟動畫。
+        """
+        if visible == self._sidebar_shown:
+            return
+        self._sidebar_shown = visible
+        start = self._sidebar.maximumWidth() if self._sidebar.isVisible() else 0
+        if visible:
+            self._sidebar.setMinimumWidth(0)
+            self._sidebar.setMaximumWidth(0)
+            self._sidebar.show()
+        motion.glide(self._sidebar_animation, start, _SIDEBAR_WIDTH if visible else 0)
+
+    def _on_sidebar_slide_finished(self) -> None:
+        if self._sidebar_shown:
+            # 還原固定寬：展開後不該再被版面依 sizeHint 壓縮
+            self._sidebar.setFixedWidth(_SIDEBAR_WIDTH)
+        else:
+            self._sidebar.hide()
 
     def _toggle_sidebar(self) -> None:
         items = [self._model.item(row) for row in range(self._model.rowCount())]
-        self._sidebar_pref = "hidden" if self._sidebar.isVisible() else "shown"
+        self._sidebar_pref = "hidden" if self._sidebar_shown else "shown"
         self._settings_store.setValue("sidebar", self._sidebar_pref)
         self._update_sidebar(items)
 
