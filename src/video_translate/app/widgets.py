@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import Property, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from video_translate.app import icons, theme, tokens
+from video_translate.app import icons, motion, theme, tokens
 
 
 class SlimProgressBar(QProgressBar):
@@ -28,6 +28,9 @@ class SlimProgressBar(QProgressBar):
     - setRange(0, 100) + setValue(n)：一般進度
     - setRange(0, 0)：indeterminate（滑動片段動畫）
     - set_error(True)：fill 轉錯誤色（下載/處理失敗時）
+
+    畫出來的長度是插值後的顯示值（不跳格），QProgressBar 自己的 value
+    仍立刻是真值——輔助技術該聽到誠實的進度，不是動畫的半路值。
     """
 
     _BAR_HEIGHT = 4
@@ -39,9 +42,28 @@ class SlimProgressBar(QProgressBar):
         self.setTextVisible(False)
         self._error = False
         self._offset = 0.0
+        self._display = 0.0
+        self._fill_animation = motion.animator(
+            self, b"displayValue", duration=motion.DURATION_FAST
+        )
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._advance)
+
+    # ---- 顯示值（插值後）----
+
+    def display_value(self) -> float:
+        return self._display
+
+    def _set_display_value(self, value: float) -> None:
+        self._display = value
+        self.update()
+
+    displayValue = Property(float, display_value, _set_display_value)
+
+    def setValue(self, value: int) -> None:  # noqa: N802
+        super().setValue(value)  # 真值立刻就位（輔助技術讀這個）
+        motion.glide(self._fill_animation, self._display, float(self.value()))
 
     def set_error(self, error: bool) -> None:
         if self._error != error:
@@ -51,6 +73,9 @@ class SlimProgressBar(QProgressBar):
     # 進度模式切換與顯隱都要同步動畫計時器（隱藏時不空轉）
     def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
         super().setRange(minimum, maximum)
+        # 切模式時把顯示值歸零：切回一般模式不該從上一輪的殘值滑下來
+        self._fill_animation.stop()
+        self._set_display_value(0.0)
         self._sync_timer()
 
     def showEvent(self, event) -> None:  # noqa: ANN001
@@ -96,7 +121,7 @@ class SlimProgressBar(QProgressBar):
             if rect.width() > 0:
                 painter.drawRoundedRect(rect, radius, radius)
         elif self.maximum() > self.minimum():
-            ratio = (self.value() - self.minimum()) / (self.maximum() - self.minimum())
+            ratio = (self._display - self.minimum()) / (self.maximum() - self.minimum())
             if ratio > 0:
                 painter.drawRoundedRect(
                     QRectF(0, y, width * ratio, self._BAR_HEIGHT), radius, radius
@@ -114,6 +139,10 @@ class RingProgress(QWidget):
         super().__init__(parent)
         self.setFixedSize(self._DIAMETER, self._DIAMETER)
         self._percent = 0
+        self._display = 0.0
+        self._arc_animation = motion.animator(
+            self, b"displayPercent", duration=motion.DURATION_FAST
+        )
         # 中央百分比：字階 Title＋等寬數字（0→100 推進時數字不左右晃）
         tokens.apply_type(self, tokens.TITLE, tabular=True)
 
@@ -121,10 +150,22 @@ class RingProgress(QWidget):
         percent = max(0, min(100, percent))
         if percent != self._percent:
             self._percent = percent
-            self.update()
+            motion.glide(self._arc_animation, self._display, float(percent))
 
     def percent(self) -> int:
+        """真值（輔助技術與視窗標題用的那個），非插值中的顯示值。"""
         return self._percent
+
+    # ---- 顯示值（插值後）----
+
+    def display_percent(self) -> float:
+        return self._display
+
+    def _set_display_percent(self, value: float) -> None:
+        self._display = value
+        self.update()
+
+    displayPercent = Property(float, display_percent, _set_display_percent)
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
@@ -137,18 +178,18 @@ class RingProgress(QWidget):
         painter.setPen(track_pen)
         painter.drawEllipse(rect)
 
-        if self._percent > 0:
+        if self._display > 0:
             arc_pen = QPen(QColor(tokens.color("accent")))
             arc_pen.setWidthF(self._THICKNESS)
             arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(arc_pen)
             # 12 點鐘方向起、順時針（Qt 角度單位是 1/16 度，逆時針為正）
-            painter.drawArc(rect, 90 * 16, -int(self._percent / 100 * 360 * 16))
+            painter.drawArc(rect, 90 * 16, -int(self._display / 100 * 360 * 16))
 
         painter.setFont(self.font())
         painter.setPen(QColor(tokens.color("text-primary")))
         painter.drawText(
-            self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self._percent}%"
+            self.rect(), Qt.AlignmentFlag.AlignCenter, f"{round(self._display)}%"
         )
 
 
