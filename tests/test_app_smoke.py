@@ -655,14 +655,18 @@ def test_dock_icon_tracks_and_restores(qapp, temp_settings, fake_keyring) -> Non
     """Dock 進度與視窗標題同進退：處理中畫進度條，全部結束／清空即還原底圖。"""
     from video_translate.app.main_window import WINDOW_TITLE, MainWindow
 
+    from PySide6.QtGui import QIcon
+
     def dock_image():  # noqa: ANN202
         return qapp.windowIcon().pixmap(window._base_icon.size()).toImage()
 
+    qapp.setWindowIcon(QIcon())  # app icon 是全域狀態，先清乾淨再看
     window = MainWindow()
     window.show()
     qapp.processEvents()
     base = window._base_icon.toImage()
-    assert dock_image() == base  # 閒置：乾淨的底圖
+    # 還沒有進度可畫時不碰 app icon——打包的 .icns 自己顯示，別被重繪版換掉
+    assert qapp.windowIcon().isNull()
 
     ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "ab"])
     window._model.set_status(ids[0], "running")

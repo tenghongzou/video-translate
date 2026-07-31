@@ -77,9 +77,10 @@ class MainWindow(QMainWindow):
         self._engine_settings = settings_dialog.load_engine_settings()
         self._closing = False  # 關窗收尾中：擋掉重入的 closeEvent
         self._title_state: tuple[int, int, int] | None = None  # 標題節流：(第幾件, 總數, 百分比)
-        # Dock 進度的底圖：全程只有這一張，還原＝畫回它本身
+        # Dock 進度的底圖：全程只有這一張，還原＝畫回它本身。
+        # 刻意不在啟動時就 setWindowIcon——沒有進度可畫時讓打包的 .icns
+        #（macOS bundle icon）自己顯示，別用重繪版把它換掉
         self._base_icon = icons.app_icon_pixmap(dock.ICON_SIZE)
-        self._set_dock_progress(None)
         # 健康檢查／首次設定／模型下載的狀態與 worker 生命週期（見 model_setup 模組）
         self._setup = ModelSetupController(self)
 
@@ -849,6 +850,10 @@ class MainWindow(QMainWindow):
             if self._model.item(row).status in ("running", "queued")
         }
         self._tray.hide()
+        # 關窗不留進度痕跡：收尾要等背景執行緒，期間 Dock 上不該還掛著
+        # 一條停住的進度條
+        if self._title_state is not None:
+            self._set_dock_progress(None)
         # 0) 讓晚到的健康檢查結果失效：關窗後才送達的結果不得再啟動
         #    自動下載 worker（否則視窗銷毀時 thread 還在跑）
         self._setup.invalidate_pending_results()

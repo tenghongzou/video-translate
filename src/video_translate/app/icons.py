@@ -1,8 +1,12 @@
-"""自備線性 SVG 圖示集（SF Symbols 風格，1.5–2px 描邊）。
+"""App 內的向量圖形：介面線性圖示集，以及 app icon 本身。
 
-不依賴 SF Symbols（Qt 取不到）也不依賴 qfluentwidgets——
-圖示以 24×24 viewBox 的 SVG path 內嵌，render 時代入顏色與尺寸，
-2x devicePixelRatio 輸出確保 Retina 銳利。
+介面圖示（pixmap/icon）是自備的 SF Symbols 風格線稿——不依賴 SF Symbols
+（Qt 取不到）也不依賴 qfluentwidgets：以 24×24 viewBox 的 SVG path 內嵌，
+render 時代入顏色與尺寸，2x devicePixelRatio 輸出確保 Retina 銳利。
+
+App icon（app_icon_pixmap）是另一回事：1024 viewBox、顏色寫死在圖形裡、
+不套 DPR。它同時是打包用的 .icns/.ico 來源與 Dock 進度的底圖，兩邊必須
+是同一張圖（見 app/dock.py 與 scripts/make_icon*.py）。
 """
 
 from __future__ import annotations
