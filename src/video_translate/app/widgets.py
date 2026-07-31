@@ -72,11 +72,21 @@ class SlimProgressBar(QProgressBar):
 
     # 進度模式切換與顯隱都要同步動畫計時器（隱藏時不空轉）
     def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
+        # 只有「範圍真的變了」才歸零顯示值。呼叫端（如 SetupCard）每次更新
+        # 進度都會先重設同一個範圍，無條件歸零會讓填色每格從 0 重滑一次
+        # （鋸齒），失敗時更會讓錯誤紅完全畫不出來（長度 0）
+        changed = (minimum, maximum) != (self.minimum(), self.maximum())
         super().setRange(minimum, maximum)
-        # 切模式時把顯示值歸零：切回一般模式不該從上一輪的殘值滑下來
-        self._fill_animation.stop()
-        self._set_display_value(0.0)
+        if changed:
+            self._fill_animation.stop()
+            self._set_display_value(0.0)
         self._sync_timer()
+
+    def reset(self) -> None:
+        """QProgressBar.reset() 會把 value 打回 minimum——顯示值要跟上。"""
+        super().reset()
+        self._fill_animation.stop()
+        self._set_display_value(float(self.minimum()))
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
@@ -107,7 +117,7 @@ class SlimProgressBar(QProgressBar):
         y = (self.height() - self._BAR_HEIGHT) / 2
         radius = self._BAR_HEIGHT / 2
 
-        painter.setBrush(_rgba(tokens.color("progress-track")))
+        painter.setBrush(tokens.qcolor("progress-track"))
         painter.drawRoundedRect(QRectF(0, y, width, self._BAR_HEIGHT), radius, radius)
 
         fill = tokens.color("status-error" if self._error else "accent")
@@ -173,7 +183,7 @@ class RingProgress(QWidget):
         half = self._THICKNESS / 2
         rect = QRectF(self.rect()).adjusted(half + 1, half + 1, -half - 1, -half - 1)
 
-        track_pen = QPen(_rgba(tokens.color("progress-track")))
+        track_pen = QPen(tokens.qcolor("progress-track"))
         track_pen.setWidthF(self._THICKNESS)
         painter.setPen(track_pen)
         painter.drawEllipse(rect)
@@ -310,13 +320,3 @@ QFrame#inlineBanner QLabel {{
         )
         self._icon.setPixmap(icons.pixmap(icon_name, icon_color, 16))
         self._close_button.setIcon(icons.icon("x", tokens.color("text-secondary"), 14))
-
-
-def _rgba(css: str) -> QColor:
-    """把 token 的 'rgba(r, g, b, a)' 字串轉 QColor（也接受 #RRGGBB）。"""
-    if css.startswith("#"):
-        return QColor(css)
-    parts = css.removeprefix("rgba(").removesuffix(")").split(",")
-    r, g, b = (int(p.strip()) for p in parts[:3])
-    alpha = float(parts[3].strip())
-    return QColor(r, g, b, round(alpha * 255))

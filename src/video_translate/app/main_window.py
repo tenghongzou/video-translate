@@ -62,6 +62,7 @@ from video_translate.app.worker import PipelineWorker
 from video_translate.core.types import Job
 
 _SIDEBAR_WIDTH = 260  # 佇列側欄寬度（px）
+_SIDEBAR_CONTENT_WIDTH = _SIDEBAR_WIDTH - 12  # 扣掉側欄的左內距
 
 
 class MainWindow(QMainWindow):
@@ -147,13 +148,17 @@ class MainWindow(QMainWindow):
         # 單焦點哲學不變：1 支影片時不出現，批次時才滑出當工作台
         self._sidebar = QFrame(central)
         self._sidebar.setObjectName("queueSidebar")
-        self._sidebar.setFixedWidth(_SIDEBAR_WIDTH)
+        # 滑出＝逐步「揭露」固定寬的內容，而不是把內容擠成一條再撐開：
+        # 動畫只推 maximumWidth（minimumWidth 固定 0），內容自己有固定寬度，
+        # 側欄的 sizeHint 因此穩定在 _SIDEBAR_WIDTH，寬度就精準跟著上限走。
+        # （每幀改 minimumWidth 會逼整棵版面重算約束——列增刪時撞上正在
+        # 銷毀的列 widget，會偶發 segfault）
+        self._sidebar.setMinimumWidth(0)
+        self._sidebar.setMaximumWidth(0)
         self._sidebar_shown = False  # 意圖（動畫期間與 isVisible() 不一致）
         self._sidebar_animation = motion.animator(
             self._sidebar, b"maximumWidth", duration=motion.DURATION_SLIDE
         )
-        # 寬度動畫只推 maximumWidth；min 跟著推，滑動中版面才不會回彈
-        self._sidebar_animation.valueChanged.connect(self._sidebar.setMinimumWidth)
         self._sidebar_animation.finished.connect(self._on_sidebar_slide_finished)
         self._sidebar.setStyleSheet(
             "#queueSidebar { border: none; border-left: 1px solid palette(midlight); }"
@@ -183,6 +188,8 @@ class MainWindow(QMainWindow):
         side.addWidget(self._queue_header, 0)
 
         self._job_list = JobListPanel(self._model, self._sidebar)
+        # 內容固定寬：滑動時被裁切而非重排（列不必每幀重算換行／截斷）
+        self._job_list.setFixedWidth(_SIDEBAR_CONTENT_WIDTH)
         self._job_list.removeRequested.connect(self._on_remove_requested)
         self._job_list.cancelRequested.connect(self._on_cancel_requested)
         self._job_list.retryRequested.connect(self._on_retry_requested)
@@ -496,18 +503,20 @@ class MainWindow(QMainWindow):
         if visible == self._sidebar_shown:
             return
         self._sidebar_shown = visible
-        start = self._sidebar.maximumWidth() if self._sidebar.isVisible() else 0
         if visible:
-            self._sidebar.setMinimumWidth(0)
-            self._sidebar.setMaximumWidth(0)
             self._sidebar.show()
-        motion.glide(self._sidebar_animation, start, _SIDEBAR_WIDTH if visible else 0)
+        started = motion.glide(
+            self._sidebar_animation,
+            self._sidebar.maximumWidth(),
+            _SIDEBAR_WIDTH if visible else 0,
+        )
+        if not started:
+            # 沒有可動的距離（例如滑出才剛開始就被切回來）：finished 不會
+            # 發射，直接落終態，否則側欄會停在 0 寬卻沒真的隱藏
+            self._on_sidebar_slide_finished()
 
     def _on_sidebar_slide_finished(self) -> None:
-        if self._sidebar_shown:
-            # 還原固定寬：展開後不該再被版面依 sizeHint 壓縮
-            self._sidebar.setFixedWidth(_SIDEBAR_WIDTH)
-        else:
+        if not self._sidebar_shown:
             self._sidebar.hide()
 
     def _toggle_sidebar(self) -> None:

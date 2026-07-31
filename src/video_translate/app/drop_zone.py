@@ -31,9 +31,6 @@ _ICON_SIZE = 32
 _ICON_HOVER_SCALE = 1.05
 _ICON_BOX = round(_ICON_SIZE * _ICON_HOVER_SCALE)
 
-# drag-over 底色的最終不透明度（≈ tokens 的 accent-tint 濃度）
-_TINT_ALPHA = 26
-
 _SUBTITLE_TEXT = "或點擊選擇檔案（⌘O）"
 _REJECT_HINT = "只能加入影片檔（mp4、mkv、mov 等）"
 
@@ -260,8 +257,9 @@ class DropZone(QWidget):
             pen.setStyle(
                 Qt.PenStyle.SolidLine if self._hover >= 0.5 else Qt.PenStyle.DashLine
             )
-            fill = _accent_color()
-            fill.setAlpha(round(_TINT_ALPHA * self._hover))
+            # 底色濃度直接取 accent-tint token（深淺兩套濃度不同，不能寫死）
+            fill = tokens.qcolor("accent-tint")
+            fill.setAlpha(round(fill.alpha() * self._hover))
             painter.setBrush(fill)
         elif self.hasFocus():
             # 鍵盤聚焦：實線 focus ring（主題色）
