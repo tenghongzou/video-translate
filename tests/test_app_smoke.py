@@ -651,6 +651,44 @@ def test_window_title_shows_overall_progress(qapp, temp_settings, fake_keyring) 
     qapp.processEvents()
 
 
+def test_dock_icon_tracks_and_restores(qapp, temp_settings, fake_keyring) -> None:
+    """Dock 進度與視窗標題同進退：處理中畫進度條，全部結束／清空即還原底圖。"""
+    from video_translate.app.main_window import WINDOW_TITLE, MainWindow
+
+    def dock_image():  # noqa: ANN202
+        return qapp.windowIcon().pixmap(window._base_icon.size()).toImage()
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    base = window._base_icon.toImage()
+    assert dock_image() == base  # 閒置：乾淨的底圖
+
+    ids = window._model.add_jobs([Job(video_path=Path(f"{n}.mp4")) for n in "ab"])
+    window._model.set_status(ids[0], "running")
+    window._model.update_progress(ids[0], "transcribe", 50, 100, "")
+    qapp.processEvents()
+    assert "處理中 1/2" in window.windowTitle()
+    running_image = dock_image()
+    assert running_image != base  # 標題有進度時，Dock 也必須有
+
+    window._model.set_status(ids[0], "done", output_path=Path("a.zh-TW.srt"))
+    qapp.processEvents()
+    assert dock_image() != running_image  # 進度推進 → 圖示跟著走
+
+    window._model.set_status(ids[1], "done", output_path=Path("b.zh-TW.srt"))
+    qapp.processEvents()
+    assert window.windowTitle() == WINDOW_TITLE
+    assert dock_image() == base  # 全部完成 → 不殘留進度痕跡
+
+    window._model.clear_finished()
+    qapp.processEvents()
+    assert dock_image() == base  # 清除佇列後依然是底圖
+
+    window.close()
+    qapp.processEvents()
+
+
 # ---- worker：略過已移除的 queued 工作 ----
 
 

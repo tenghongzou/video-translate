@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence
+from PySide6.QtGui import QAction, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -39,6 +39,7 @@ except ImportError:  # pragma: no cover - 版本差異防護
 import shutil
 
 from video_translate.app import (
+    dock,
     icons,
     motion,
     queue_store,
@@ -76,6 +77,9 @@ class MainWindow(QMainWindow):
         self._engine_settings = settings_dialog.load_engine_settings()
         self._closing = False  # 關窗收尾中：擋掉重入的 closeEvent
         self._title_state: tuple[int, int, int] | None = None  # 標題節流：(第幾件, 總數, 百分比)
+        # Dock 進度的底圖：全程只有這一張，還原＝畫回它本身
+        self._base_icon = icons.app_icon_pixmap(dock.ICON_SIZE)
+        self._set_dock_progress(None)
         # 健康檢查／首次設定／模型下載的狀態與 worker 生命週期（見 model_setup 模組）
         self._setup = ModelSetupController(self)
 
@@ -541,9 +545,10 @@ class MainWindow(QMainWindow):
         self._clear_button.setVisible(visible)
 
     def _update_window_title(self) -> None:
-        """視窗標題帶總進度：處理中 k/n（目前工作 percent%）；全部結束還原。
+        """視窗標題與 Dock 進度：處理中 k/n（目前工作 percent%）；全部結束還原。
 
-        Dock 圖示 badge 同步顯示未完成件數（Qt 6.5+，macOS 原生預期）。
+        標題、Dock 進度條與件數 badge 都從同一組節流後的數字算出——
+        兩邊不講不同故事（規劃書）。Dock badge 是 Qt 6.5+ 的 macOS 原生預期。
         """
         items = [self._model.item(row) for row in range(self._model.rowCount())]
         active = [it for it in items if it.status in ("running", "queued")]
@@ -554,6 +559,7 @@ class MainWindow(QMainWindow):
             if self._title_state is not None:
                 self._title_state = None
                 self.setWindowTitle(WINDOW_TITLE)
+                self._set_dock_progress(None)  # 閒置：圖示還原，不留進度痕跡
             return
         total = len(items)
         current = total - len(active) + 1  # 完成數 + 1 ＝ 正在處理第幾件
@@ -564,6 +570,14 @@ class MainWindow(QMainWindow):
             return  # 節流：數字沒變不重設標題
         self._title_state = state
         self.setWindowTitle(f"{WINDOW_TITLE} — 處理中 {current}/{total}（{percent}%）")
+        self._set_dock_progress(dock.batch_progress(current, total, percent))
+
+    def _set_dock_progress(self, progress: float | None) -> None:
+        """把批次總進度畫到 app icon（Dock／Windows 工作列）。"""
+        app = QGuiApplication.instance()
+        if app is None:
+            return
+        app.setWindowIcon(QIcon(dock.render_progress(self._base_icon, progress)))
 
     # ---- 拖入檔案 → 建 Job ----
 

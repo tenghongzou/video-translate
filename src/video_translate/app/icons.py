@@ -97,3 +97,48 @@ def pixmap(name: str, color: str, size: int, dpr: float = 2.0) -> QPixmap:
 @lru_cache(maxsize=128)
 def icon(name: str, color: str, size: int = 20) -> QIcon:
     return QIcon(pixmap(name, color, size))
+
+
+# ---- App icon（Dock／工作列／打包用的同一份來源）----
+
+# 1024 viewBox；圓角方塊留 10% 邊距（macOS 慣例）。
+# Big Sur 式圓角方塊、Azure 品牌漸層底、白色膠框圖形＋底部兩條字幕條——
+# 「影片進、字幕出」一眼可讀。
+# scripts/make_icon.py 產 .icns 時也讀這裡，Dock 上畫進度的底圖才會與
+# 打包出來的 app icon 是同一張（兩份 SVG 會悄悄走鐘）。
+_APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#87CEEB"/>
+      <stop offset="1" stop-color="#0C7095"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- 膠框：圓角外框＋左右齒孔線＋橫向分隔 -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="44" stroke-linecap="round">
+    <rect x="268" y="248" width="488" height="360" rx="48"/>
+    <line x1="388" y1="268" x2="388" y2="588"/>
+    <line x1="636" y1="268" x2="636" y2="588"/>
+    <line x1="288" y1="428" x2="736" y2="428"/>
+  </g>
+  <!-- 字幕條：一長一短，圓頭 -->
+  <g fill="#FFFFFF">
+    <rect x="268" y="672" width="488" height="52" rx="26"/>
+    <rect x="356" y="764" width="312" height="52" rx="26"/>
+  </g>
+</svg>"""
+
+
+@lru_cache(maxsize=8)
+def app_icon_pixmap(size: int) -> QPixmap:
+    """App icon 的 pixmap（1:1 邏輯像素，不套 DPR）。
+
+    Dock 進度是把進度條畫在這張圖上（見 app/dock.py），所以這裡要的是
+    實際像素尺寸而非邏輯尺寸——設了 DPR 會讓 QPainter 的座標對不上。
+    """
+    pm = QPixmap()
+    ok = pm.loadFromData(
+        QByteArray(_APP_ICON_SVG.format(px=size).encode("utf-8")), "SVG"
+    )
+    assert ok and not pm.isNull(), f"App icon SVG render 失敗（{size}px）"
+    return pm
