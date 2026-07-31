@@ -28,11 +28,13 @@ class SetupCard(QFrame):
         layout.setSpacing(6)
 
         title = QLabel("首次設定：下載 AI 模型", self)
-        title.setStyleSheet("font-weight: bold; border: none; background: transparent;")
+        tokens.apply_type(title, tokens.HEADLINE)
+        title.setStyleSheet("border: none; background: transparent;")
         layout.addWidget(title)
 
         desc = QLabel("下載期間可以先把影片拖進來排隊；中途關閉，下次會從斷點續傳", self)
         desc.setWordWrap(True)
+        tokens.apply_type(desc, tokens.FOOTNOTE)
         desc.setStyleSheet("border: none; background: transparent;")
         layout.addWidget(desc)
 
@@ -44,6 +46,8 @@ class SetupCard(QFrame):
         bottom = QHBoxLayout()
         self._status_label = QLabel("準備下載…", self)
         self._status_label.setWordWrap(True)
+        # 下載進度的 MB／百分比會逐格推進，套等寬數字
+        tokens.apply_type(self._status_label, tokens.FOOTNOTE, tabular=True)
         self._status_label.setStyleSheet("border: none; background: transparent;")
         bottom.addWidget(self._status_label, 1)
         self._retry_button = QPushButton("重試", self)

@@ -8,7 +8,6 @@ _update_scene() 餵入，場景只負責呈現與轉發使用者動作。
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from video_translate.app import icons, theme, tokens, widgets
@@ -45,10 +44,7 @@ class WelcomeStage(QWidget):
 
         title = QLabel("影片自動字幕翻譯", self)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_font = QFont(title.font())
-        title_font.setPointSize(20)
-        title_font.setWeight(QFont.Weight.DemiBold)
-        title.setFont(title_font)
+        tokens.apply_type(title, tokens.TITLE)
         layout.addWidget(title)
 
         self._value_label = QLabel(
@@ -58,15 +54,18 @@ class WelcomeStage(QWidget):
         )
         self._value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._value_label.setWordWrap(True)
+        tokens.apply_type(self._value_label, tokens.BODY)
         layout.addWidget(self._value_label)
 
         self._requirement_label = QLabel(self)
         self._requirement_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._requirement_label.setWordWrap(True)
+        tokens.apply_type(self._requirement_label, tokens.FOOTNOTE)
         layout.addWidget(self._requirement_label)
 
         self._disk_label = QLabel(self)
         self._disk_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tokens.apply_type(self._disk_label, tokens.FOOTNOTE)
         layout.addWidget(self._disk_label)
 
         buttons = QHBoxLayout()
@@ -130,24 +129,24 @@ class ActiveStage(QWidget):
         layout.setContentsMargins(0, tokens.SPACING_MD, 0, tokens.SPACING_SM)
         layout.setSpacing(tokens.SPACING_SM)
 
-        self._ring = widgets.RingProgress(96, self)
+        self._ring = widgets.RingProgress(self)
         layout.addLayout(_centered(self._ring))
 
         self._name_label = QLabel(self)
         self._name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name_font = QFont(self._name_label.font())
-        name_font.setPointSize(15)
-        name_font.setWeight(QFont.Weight.DemiBold)
-        self._name_label.setFont(name_font)
+        tokens.apply_type(self._name_label, tokens.HEADLINE)
         layout.addWidget(self._name_label)
 
+        # 階段文字帶剩餘時間、摘要帶批次 k/n——兩者都會逐格推進，套等寬數字
         self._stage_label = QLabel(self)
         self._stage_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._stage_label.setWordWrap(True)
+        tokens.apply_type(self._stage_label, tokens.FOOTNOTE, tabular=True)
         layout.addWidget(self._stage_label)
 
         self._summary_label = QLabel(self)
         self._summary_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tokens.apply_type(self._summary_label, tokens.FOOTNOTE, tabular=True)
         layout.addWidget(self._summary_label)
 
         self._cancel_button = QPushButton("取消目前工作", self)
@@ -203,19 +202,18 @@ class DoneStage(QWidget):
 
         self._title_label = QLabel("全部完成", self)
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_font = QFont(self._title_label.font())
-        title_font.setPointSize(16)
-        title_font.setWeight(QFont.Weight.DemiBold)
-        self._title_label.setFont(title_font)
+        tokens.apply_type(self._title_label, tokens.TITLE)
         layout.addWidget(self._title_label)
 
         self._summary_label = QLabel(self)
         self._summary_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tokens.apply_type(self._summary_label, tokens.BODY)
         layout.addWidget(self._summary_label)
 
         self._hint_label = QLabel("字幕檔已放在影片旁邊——播放器會自動載入同名 .srt", self)
         self._hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hint_label.setWordWrap(True)
+        tokens.apply_type(self._hint_label, tokens.FOOTNOTE)
         layout.addWidget(self._hint_label)
 
         buttons = QHBoxLayout()

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from video_translate.app import theme
+from video_translate.app import theme, tokens
 from video_translate.core.types import EngineSettings
 
 SETTINGS_ORG = "VideoTranslate"
@@ -171,6 +171,7 @@ class SettingsDialog(QDialog):
     def _hint(text: str, parent: QWidget) -> QLabel:
         label = QLabel(text, parent)
         label.setWordWrap(True)
+        tokens.apply_type(label, tokens.FOOTNOTE)
         label.setStyleSheet(f"color: {theme.secondary_text_color()};")
         return label
 

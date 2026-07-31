@@ -1,4 +1,4 @@
-"""設計 token 單一來源：色彩（深淺雙套）、間距、圓角與全 app QSS。
+"""設計 token 單一來源：色彩（深淺雙套）、字階、間距、圓角與全 app QSS。
 
 策略是「原生控件 + 最小 QSS」：macOS 上原生 Qt 控件（按鈕、下拉、
 勾選框、對話框）本來就渲染系統樣式，不要蓋掉；QSS 只管視窗底色、
@@ -7,12 +7,66 @@
 
 所有色值都經過 WCAG 對比驗證（見 tests/test_theme.py）：
 文字色對 bg-surface 與 bg-window 皆 ≥ 4.5:1。
+
+字階同理是唯一來源：app 層只能經 apply_type()／type_font() 取字級，
+不得自己寫 setPointSize/font-size（守門見 tests/test_type_scale.py）。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QFont, QGuiApplication
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QWidget
+
+# ---- 字階（六級；全 app 僅此六個字級）----
+
+
+@dataclass(frozen=True)
+class TypeStyle:
+    """字階的一級：字級（pt）與字重。字體家族一律沿用系統字體。"""
+
+    size: int
+    weight: QFont.Weight
+
+
+_SEMIBOLD = QFont.Weight.DemiBold
+_REGULAR = QFont.Weight.Normal
+
+TITLE = TypeStyle(20, _SEMIBOLD)  # 場景標題（歡迎／空投遞／完成）
+HEADLINE = TypeStyle(13, _SEMIBOLD)  # 檔名等次級標題
+BODY = TypeStyle(13, _REGULAR)  # 內文（＝ macOS 系統預設字級）
+CALLOUT = TypeStyle(12, _SEMIBOLD)  # 需要一眼抓到的短標籤（狀態）
+FOOTNOTE = TypeStyle(12, _REGULAR)  # 註解、階段文字、摘要
+CAPTION = TypeStyle(11, _REGULAR)  # 最次級的附註
+
+# OpenType 等寬數字（tabular figures）：各數字等寬，數值推進時版面不抖動。
+# PySide6 ≥ 6.8 已鎖定（見 pyproject），QFont.setFeature 可用。
+_TABULAR_FIGURES = QFont.Tag("tnum")
+
+
+def type_font(style: TypeStyle, base: QFont | None = None, *, tabular: bool = False) -> QFont:
+    """依字階產生 QFont；base 給定時沿用其字體家族等其餘屬性。
+
+    tabular=True 套等寬數字——用於會逐格推進的數值（進度百分比、
+    剩餘時間、批次 k/n），避免數字換位時整行左右晃動。
+    """
+    font = QFont(base) if base is not None else QFont()
+    font.setPointSize(style.size)
+    font.setWeight(style.weight)
+    if tabular:
+        font.setFeature(_TABULAR_FIGURES, 1)
+    return font
+
+
+def apply_type(widget: QWidget, style: TypeStyle, *, tabular: bool = False) -> None:
+    """把字階套到元件上（沿用元件目前的字體家族）。"""
+    widget.setFont(type_font(style, widget.font(), tabular=tabular))
+
 
 # ---- 間距（4pt 網格）與圓角 ----
 
@@ -123,7 +177,7 @@ QPushButton#primaryButton {{
     border: none;
     border-radius: {RADIUS_CONTROL}px;
     padding: 5px 14px;
-    font-weight: 600;
+    font-weight: {_SEMIBOLD.value};
 }}
 QPushButton#primaryButton:hover {{
     background: {color("accent-hover")};
