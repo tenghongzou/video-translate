@@ -241,8 +241,12 @@ src/video_translate/
 - **A1** ✅（2026-07-13）：主視窗 + 拖放 + 單檔完整跑通 + 進度顯示 + 輸出 SRT；新增第三引擎 claude-cli（走 Claude Code 訂閱，免 API key）
 - **A2** ✅（2026-07-13）：多檔佇列（穩定 job_id：移除/取消/重試/清除已完成）、設定對話框（whisper/本地引擎/Claude key 存 keyring/CLI 模型/術語表/格式）、術語表接入管線、VTT 輸出、引擎健康檢查執行緒生命週期修復（segfault 根除）
 - **A3** ✅（2026-07-13）：PyInstaller 打包 `dist/VideoTranslate.app`（239MB，arm64，含 `--self-check` 診斷；未簽章，首次右鍵開啟）、字幕燒錄（ffmpeg subtitles filter + PingFang TC，自動偵測 libass 能力並回退 ffmpeg-full）、CLI `--burn-in` 與 App「燒錄影片」選項。
-  未做（後續）：首次啟動精靈、自訂 icon、Windows/Linux CI matrix 建置、簽章與公證。
   注意：本機燒錄需 `brew install ffmpeg-full`（Homebrew 精簡版 ffmpeg 無 libass）。
+- **A4** ✅（2026-07-14）：UI/UX 重設計 Phase 0–4（依 `docs/uiux-redesign-v2.md`）：設計 token 化並移除 qfluentwidgets、Azure 品牌色、中央舞台狀態機、歡迎頁首次旅程（明確同意＋模型合併下載，取代原「首次啟動精靈」）、本批選項確認條、字幕預覽、佇列持久化、ASR 結果快取、自訂 App icon。
+- **A5** ✅（2026-07-15～16）：Windows 支援與強健化：Windows 打包（`VideoTranslate.exe`）與根 README、claude CLI `.cmd` 解析、燒錄 stderr 死鎖修正與中途取消、模型下載完整性驗證、Windows 防睡眠、佇列改右側側欄、`main_window` 拆成多個 controller。
+- **A6** ✅（2026-08-05～06）：字階 token 化、統一動效層、Dock icon 批次總進度、打包隨附 ffmpeg、翻譯平行化＋規則式校驗。
+  品質／穩定性修正：長片後段掉句（VAD 崩潰偵測重跑＋PyAV 解碼截斷時改用 ffmpeg 後援）、Hunyuan-MT 改用官方中文提示模板、佇列側欄捲軸振盪造成的堆疊溢位崩潰（Qt6Gui `0xC00000FD`）。
+- 未做（後續）：Windows/Linux CI matrix 建置（尚無 `.github/workflows`）、Linux 打包、簽章與公證。
 
 ## 11. 環境需求
 

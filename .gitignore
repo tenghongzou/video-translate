@@ -18,3 +18,7 @@ packaging/vendor/
 *.zh-TW.srt
 *.zh-TW.vtt
 *.zh-TW.mp4
+
+# 崩潰傾印（WER LocalDumps，單檔可達 2GB）
+crashdumps/
+*.dmp
