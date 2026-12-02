@@ -87,12 +87,25 @@ def _self_check() -> int:
         origin = "bundled" if path == _bundled_ffmpeg() else "PATH"
         return f"{origin}: {path}"
 
+    def _gpu_accel() -> str:
+        # 只回報狀態、不視為失敗：沒有 NVIDIA GPU 時內置引擎本就走 CPU
+        from video_translate.core import gpu_runtime, llama_server  # noqa: F401
+
+        if not gpu_runtime.is_supported_platform():
+            return "不支援此平台（內置引擎走 CPU）"
+        if not gpu_runtime.has_nvidia_gpu():
+            return "未偵測到 NVIDIA GPU（內置引擎走 CPU）"
+        if not gpu_runtime.has_runtime():
+            return "偵測到 NVIDIA GPU，加速元件尚未下載"
+        return f"就緒：{gpu_runtime.server_exe()}"
+
     check("opencc", _opencc)
     check("faster_whisper", _faster_whisper)
     check("ctranslate2", _ctranslate2)
     check("PySide6/SVG icons", _qt)
     check("av", _av)
     check("ffmpeg (burn)", _ffmpeg)
+    check("GPU 加速 (llama-server)", _gpu_accel)
 
     if failures:
         print(f"self-check FAILED ({len(failures)} error(s))")

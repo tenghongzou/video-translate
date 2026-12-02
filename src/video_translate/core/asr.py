@@ -78,6 +78,96 @@ def _resolve_model(
     return str(path)
 
 
+# 依相依順序預載（cublas 依賴 cublasLt）；保留 handle，DLL 才不會被卸載
+_CUDA_PRELOAD = ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll")
+_cuda_dlls: list | None = None
+
+
+def _register_cuda_dlls() -> None:
+    """讓 ctranslate2 能使用 GPU 加速元件附帶的 cuBLAS。
+
+    ctranslate2 的 Windows wheel 只附 cuDNN、不附 cuBLAS，執行期以裸檔名
+    LoadLibrary 載入 cublas64_12.dll。只有裝了 CUDA Toolkit 的開發機找得到；
+    一般使用者有 NVIDIA 驅動卻沒 Toolkit 時，device="auto" 會選 CUDA，第一次
+    推論才炸「cublas64_12.dll is not found」。GPU 加速元件（llama.cpp 官方
+    cudart 包，CUDA 12.4）正好附了這些 DLL，同屬 CUDA 12 次版本相容範圍。
+
+    ctranslate2 的裸檔名載入不搜尋 os.add_dll_directory 登記的目錄（實測），
+    因此改以完整路徑預載：同名模組已在行程內時，LoadLibrary 直接回傳既有
+    handle。系統本身就找得到（如已裝 Toolkit）時不預載，維持原行為。
+    """
+    global _cuda_dlls
+    if _cuda_dlls is not None:
+        return
+    _cuda_dlls = []
+    import sys
+
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    from . import gpu_runtime
+
+    # 檔名一律經由 _CUDA_PRELOAD 取用、不寫字面常數：PyInstaller 會掃描
+    # ctypes.WinDLL("字面檔名") 並把建置機上的同名 DLL（Toolkit 的 cuBLAS，
+    # 約 600 MB）打進安裝包
+    try:
+        ctypes.WinDLL(_CUDA_PRELOAD[-1])  # 系統已可解析（裝了 Toolkit 等）：不介入
+        return
+    except OSError:
+        pass
+    try:
+        if not gpu_runtime.has_runtime():
+            return
+        base = gpu_runtime.runtime_dir()
+        for name in _CUDA_PRELOAD:
+            path = base / name
+            if path.is_file():
+                _cuda_dlls.append(ctypes.WinDLL(str(path)))
+    except OSError:
+        pass  # 載入失敗就維持原狀，交給 load_whisper_model 的 CPU 退路
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(k in text for k in ("cublas", "cudnn", "cuda", "cudart"))
+
+
+def load_whisper_model(model_ref: str, on_progress: ProgressCallback | None = None):  # noqa: ANN201
+    """建立 WhisperModel：優先 GPU，CUDA 函式庫不可用時自動退回 CPU。
+
+    CUDA DLL 缺失不會在建構時報錯，而是在第一次推論時才丟 RuntimeError，
+    所以先用一秒靜音試跑；失敗就以 CPU（int8）重建，整個工作不必失敗。
+    """
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    _register_cuda_dlls()
+    model = WhisperModel(
+        model_ref, device="auto", compute_type="auto", download_root=_model_dir()
+    )
+    if model.model.device != "cuda":
+        return model
+    try:
+        segments, _ = model.transcribe(
+            np.zeros(_SAMPLE_RATE, dtype=np.float32), language="en", vad_filter=False
+        )
+        list(segments)  # generator：真正跑推論才會觸發 DLL 載入
+    except RuntimeError as exc:
+        if not _is_cuda_runtime_error(exc):
+            raise
+        import logging
+
+        logging.getLogger(__name__).warning("GPU 語音辨識不可用，改用 CPU：%s", exc)
+        if on_progress is not None:
+            on_progress("transcribe", 0, 0, "GPU 語音辨識不可用，改用 CPU（速度較慢）…")
+        del model
+        model = WhisperModel(
+            model_ref, device="cpu", compute_type="int8", download_root=_model_dir()
+        )
+    return model
+
+
 def chunk_offsets(total_samples: int, chunk_seconds: int = _CHUNK_SECONDS) -> list[int]:
     """回傳每塊起點的 sample index（最後不足一塊也算一塊）。"""
     chunk = chunk_seconds * _SAMPLE_RATE
@@ -183,9 +273,6 @@ def transcribe(
     不需要外部 ffmpeg。source_lang == "auto" 時交由 whisper 自動偵測
     （以第一個有內容的塊為準，之後鎖定該語言，避免無語音塊誤判）。
     """
-    # lazy import：避免測試環境載入模型
-    from faster_whisper import WhisperModel
-
     def _check_cancel() -> None:
         if should_cancel is not None and should_cancel():
             raise JobCancelled()
@@ -195,12 +282,7 @@ def transcribe(
     _check_cancel()
     model_ref = _resolve_model(settings.whisper_model, on_progress, should_cancel)
     _check_cancel()
-    model = WhisperModel(
-        model_ref,
-        device="auto",
-        compute_type="auto",
-        download_root=_model_dir(),
-    )
+    model = load_whisper_model(model_ref, on_progress)
     _check_cancel()
     language = None if source_lang == "auto" else source_lang
 
