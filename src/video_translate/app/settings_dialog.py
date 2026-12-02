@@ -8,6 +8,7 @@ from pathlib import Path
 import keyring
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -97,6 +98,23 @@ def _write_api_key(key: str) -> bool:
         return False
 
 
+def _read_bool(settings: QSettings, key: str, default: bool) -> bool:
+    """從 QSettings 讀回布林值（相容 INI 讀成字串 'true'/'false'）。"""
+    raw = settings.value(key, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lower = raw.strip().lower()
+        if lower in ("true", "1", "yes", "on"):
+            return True
+        if lower in ("false", "0", "no", "off"):
+            return False
+        return default
+    if raw is None:
+        return default
+    return bool(raw)
+
+
 def load_engine_settings() -> EngineSettings:
     """從 QSettings + keyring 組出 EngineSettings（缺值取 dataclass 預設）。"""
     s = open_settings()
@@ -110,6 +128,7 @@ def load_engine_settings() -> EngineSettings:
         whisper_model=str(s.value("whisper_model", d.whisper_model)) or d.whisper_model,
         embedded_repo=str(s.value("embedded_repo", d.embedded_repo)) or d.embedded_repo,
         embedded_filename=str(s.value("embedded_filename", d.embedded_filename)) or d.embedded_filename,
+        embedded_gpu=_read_bool(s, "embedded_gpu", d.embedded_gpu),
     )
 
 
@@ -285,11 +304,42 @@ class SettingsDialog(QDialog):
         page = QWidget(self)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 0, 0)
+        layout.setSpacing(6)
         layout.addWidget(
             self._hint("模型（約 4.3 GB）由 App 自動下載與管理，不需要任何設定。", page)
         )
+        self._embedded_gpu_check = QCheckBox("使用 NVIDIA GPU 加速（建議）", page)
+        self._embedded_gpu_check.setAccessibleName("使用 NVIDIA GPU 加速")
+        layout.addWidget(self._embedded_gpu_check)
+        self._gpu_status_label = self._hint("", page)
+        layout.addWidget(self._gpu_status_label)
         layout.addStretch(1)
+        theme.ensure_keyboard_focus(self._embedded_gpu_check)
         return page
+
+    def _refresh_gpu_status(self) -> None:
+        """偵測本機 NVIDIA GPU 與加速元件狀態；任何例外視為沒有 GPU。"""
+        from video_translate.core import gpu_runtime, model_store
+
+        try:
+            has_gpu = bool(gpu_runtime.is_supported_platform()) and bool(
+                gpu_runtime.has_nvidia_gpu()
+            )
+            ready = has_gpu and bool(gpu_runtime.has_runtime())
+        except Exception:  # noqa: BLE001
+            has_gpu = False
+            ready = False
+
+        self._embedded_gpu_check.setEnabled(has_gpu)
+        if not has_gpu:
+            self._gpu_status_label.setText("未偵測到 NVIDIA GPU")
+        elif ready:
+            self._gpu_status_label.setText("已就緒")
+        else:
+            size_text = model_store.format_size(gpu_runtime.RUNTIME_SIZE_ESTIMATE)
+            self._gpu_status_label.setText(
+                f"GPU 加速元件尚未下載（約 {size_text}，將於下次翻譯前自動下載）"
+            )
 
     def _build_local_page(self) -> QWidget:
         page = QWidget(self)
@@ -342,6 +392,8 @@ class SettingsDialog(QDialog):
         engine = str(s.value("engine", "embedded"))
         engine_idx = next((i for i, (v, _) in enumerate(ENGINE_OPTIONS) if v == engine), 0)
         self._engine_combo.setCurrentIndex(engine_idx)
+        self._embedded_gpu_check.setChecked(_read_bool(s, "embedded_gpu", d.embedded_gpu))
+        self._refresh_gpu_status()
 
         whisper = str(s.value("whisper_model", d.whisper_model))
         idx = WHISPER_MODELS.index(whisper) if whisper in WHISPER_MODELS else len(WHISPER_MODELS) - 1
@@ -368,6 +420,7 @@ class SettingsDialog(QDialog):
         d = EngineSettings()
         s = open_settings()
         s.setValue("engine", ENGINE_OPTIONS[self._engine_combo.currentIndex()][0])
+        s.setValue("embedded_gpu", self._embedded_gpu_check.isChecked())
         s.setValue("whisper_model", WHISPER_MODELS[self._whisper_combo.currentIndex()])
         s.setValue("local_base_url", self._local_url_edit.text().strip() or d.local_base_url)
         s.setValue("local_model", self._local_model_edit.text().strip() or d.local_model)

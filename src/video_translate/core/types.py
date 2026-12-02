@@ -63,3 +63,6 @@ class EngineSettings:
     # 內置引擎：llama-cpp-python 直接載入 GGUF，免安裝 Ollama
     embedded_repo: str = "mradermacher/Hunyuan-MT-7B-GGUF"
     embedded_filename: str = "Hunyuan-MT-7B.Q4_K_M.gguf"
+    # 內置引擎在可用時（Windows + NVIDIA GPU + 已下載 GPU 元件）改走 CUDA 版
+    # llama-server 子行程；False 或不可用時維持 llama-cpp-python（CPU）
+    embedded_gpu: bool = True

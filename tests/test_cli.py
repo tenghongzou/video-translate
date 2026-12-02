@@ -94,3 +94,24 @@ def test_progress_silent_when_stderr_redirected(monkeypatch, tmp_path, capsys) -
     err = capsys.readouterr().err
     assert "\x1b" not in err  # 無 ANSI 控制碼
     assert "[translate]" not in err  # 非 tty 不輸出進度行
+
+
+def test_cpu_flag_disables_embedded_gpu(monkeypatch, tmp_path) -> None:
+    """預設 embedded_gpu=True；加上 --cpu 後設為 False。"""
+    captured: list = []
+
+    def fake_run(job, settings, on_progress, should_cancel=None):  # noqa: ANN001, ANN202
+        captured.append(settings)
+        return job.resolved_output_path()
+
+    _invoke(monkeypatch, [str(tmp_path / "a.mp4")], fake_run)
+    _invoke(monkeypatch, [str(tmp_path / "a.mp4"), "--cpu"], fake_run)
+
+    assert captured[0].embedded_gpu is True
+    assert captured[1].embedded_gpu is False
+
+
+def test_cpu_flag_help_text() -> None:
+    help_text = cli._build_parser().format_help()
+    assert "--cpu" in help_text
+    assert "內置引擎強制用 CPU（不使用 NVIDIA GPU）" in help_text

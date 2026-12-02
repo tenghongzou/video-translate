@@ -51,11 +51,22 @@ def no_model_download(monkeypatch, tmp_path):
       使用」，讀真實磁碟會讓測試在快滿的開發機上莫名轉紅。
     """
     from video_translate.app import main_window, queue_store
-    from video_translate.core import asr, model_store, pipeline
+    from video_translate.core import asr, gpu_runtime, model_store, pipeline
     from video_translate.core.types import JobCancelled
 
     monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
     monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
+    # 預設視為沒有需要下載的 GPU 元件，避免受本機真實硬體或骨架 NotImplementedError 干擾
+    monkeypatch.setattr(gpu_runtime, "is_supported_platform", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "gpu_available", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "runtime_needed", lambda: False)
+    monkeypatch.setattr(
+        gpu_runtime,
+        "download_runtime",
+        lambda *a, **k: (_ for _ in ()).throw(model_store.DownloadCancelled()),
+    )
     monkeypatch.setattr(queue_store, "pending_path", lambda: tmp_path / "pending_queue.json")
     monkeypatch.setattr(
         main_window.shutil, "disk_usage", lambda path: SimpleNamespace(free=10**12)
@@ -1191,3 +1202,257 @@ def test_queue_store_skips_missing_video(tmp_path, monkeypatch) -> None:
     # 壞檔回空清單
     queue_store.pending_path().write_text("not json", encoding="utf-8")
     assert queue_store.load_pending() == []
+
+
+# ---- GPU 加速元件：設定頁讀寫、下載流程、關窗收尾 ----
+
+
+def test_settings_embedded_gpu_roundtrip_and_string_bool(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """embedded_gpu 預設 True；透過設定頁儲存與 QSettings 字串 'true'/'false' 皆能正確還原 bool。"""
+    from video_translate.app import settings_dialog
+    from video_translate.app.settings_dialog import SettingsDialog
+    from video_translate.core import gpu_runtime
+
+    monkeypatch.setattr(gpu_runtime, "is_supported_platform", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: False)
+
+    # 預設 True
+    assert settings_dialog.load_engine_settings().embedded_gpu is True
+
+    # 取消勾選並儲存 → INI 寫成字串 'false'，讀回必須是 Python False
+    dialog = SettingsDialog()
+    assert dialog._embedded_gpu_check.isEnabled()
+    assert dialog._embedded_gpu_check.isChecked()
+    dialog._embedded_gpu_check.setChecked(False)
+    dialog._on_save()
+    assert settings_dialog.load_engine_settings().embedded_gpu is False
+
+    # 再開啟應保留 False；重新勾選儲存 → 讀回 True
+    dialog2 = SettingsDialog()
+    assert not dialog2._embedded_gpu_check.isChecked()
+    dialog2._embedded_gpu_check.setChecked(True)
+    dialog2._on_save()
+    assert settings_dialog.load_engine_settings().embedded_gpu is True
+
+    # 直接寫入字串 'false' / 'true' 驗證轉換
+    s = settings_dialog.open_settings()
+    s.setValue("embedded_gpu", "false")
+    s.sync()
+    assert settings_dialog.load_engine_settings().embedded_gpu is False
+    s.setValue("embedded_gpu", "true")
+    s.sync()
+    assert settings_dialog.load_engine_settings().embedded_gpu is True
+
+
+def test_settings_gpu_status_states_and_exception_safety(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """設定頁 embedded 頁三種 GPU 狀態與例外降級（皆不崩潰）。"""
+    from video_translate.app.settings_dialog import SettingsDialog
+    from video_translate.core import gpu_runtime, model_store
+
+    expected_size = model_store.format_size(gpu_runtime.RUNTIME_SIZE_ESTIMATE)
+
+    # 1) 未偵測到 NVIDIA GPU → 核取方塊停用
+    monkeypatch.setattr(gpu_runtime, "is_supported_platform", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: False)
+    d1 = SettingsDialog()
+    assert not d1._embedded_gpu_check.isEnabled()
+    assert "未偵測到 NVIDIA GPU" in d1._gpu_status_label.text()
+    d1.close()
+
+    # 2) 有 GPU 但尚未下載元件 → 核取方塊啟用、顯示估算大小與自動下載說明
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: False)
+    d2 = SettingsDialog()
+    assert d2._embedded_gpu_check.isEnabled()
+    assert f"約 {expected_size}" in d2._gpu_status_label.text()
+    assert "將於下次翻譯前自動下載" in d2._gpu_status_label.text()
+    d2.close()
+
+    # 3) 有 GPU 且已下載元件 → 核取方塊啟用、顯示已就緒
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: True)
+    d3 = SettingsDialog()
+    assert d3._embedded_gpu_check.isEnabled()
+    assert "已就緒" in d3._gpu_status_label.text()
+    d3.close()
+
+    # 4) gpu_runtime 拋例外 → 視為沒有 GPU，不崩潰
+    def boom() -> bool:
+        raise RuntimeError("cuda probe failed")
+
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", boom)
+    d4 = SettingsDialog()
+    assert not d4._embedded_gpu_check.isEnabled()
+    assert "未偵測到 NVIDIA GPU" in d4._gpu_status_label.text()
+    d4.close()
+    qapp.processEvents()
+
+
+def test_gpu_runtime_missing_triggers_download_after_consent(
+    qapp, temp_settings, fake_keyring, monkeypatch, tmp_path
+) -> None:
+    """有 NVIDIA GPU 但缺元件：歡迎頁顯示 GPU 元件大小；同意後下載 GGUF 完接著下載 GPU 元件；
+    GPU 元件缺失本身不擋住開始翻譯（GGUF/whisper 都在時直接進拖放區）。"""
+    from video_translate.app.main_window import MainWindow
+    from video_translate.core import asr, gpu_runtime, model_store
+
+    expected_gpu_size = model_store.format_size(gpu_runtime.RUNTIME_SIZE_ESTIMATE)
+    gpu_present = {"ready": False}
+    gpu_download_calls: list[int] = []
+
+    monkeypatch.setattr(gpu_runtime, "is_supported_platform", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: gpu_present["ready"])
+    monkeypatch.setattr(gpu_runtime, "runtime_needed", lambda: not gpu_present["ready"])
+
+    def fake_download_runtime(on_progress=None, should_cancel=None, transport=None):  # noqa: ANN001, ANN202
+        gpu_download_calls.append(1)
+        if on_progress is not None:
+            on_progress(gpu_runtime.RUNTIME_SIZE_ESTIMATE, gpu_runtime.RUNTIME_SIZE_ESTIMATE)
+        gpu_present["ready"] = True
+        return tmp_path / "runtime"
+
+    monkeypatch.setattr(gpu_runtime, "download_runtime", fake_download_runtime)
+
+    # A) GGUF 與 whisper 都存在，僅缺 GPU 元件 → 不進歡迎頁、不擋住開始翻譯
+    window_ready = MainWindow()
+    window_ready.show()
+    qapp.processEvents()
+    assert window_ready._welcome_stage.isHidden()
+    assert window_ready._drop_zone.isVisible()
+    window_ready.close()
+    qapp.processEvents()
+
+    # B) 首次設定（GGUF 缺失 + GPU 元件缺失）→ 歡迎頁列出 GPU 元件大小，同意後依序下載 GGUF → GPU
+    gguf_present = {"ready": False}
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: gguf_present["ready"])
+    monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
+
+    def fake_download_gguf(repo, filename, on_progress=None, should_cancel=None):  # noqa: ANN001, ANN202
+        gguf_present["ready"] = True
+        return tmp_path / filename
+
+    monkeypatch.setattr(model_store, "download_gguf", fake_download_gguf)
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert window._welcome_stage.isVisible()
+    assert f"GPU 加速元件約 {expected_gpu_size}" in window._welcome_stage._requirement_label.text()
+
+    window._welcome_stage._start_button.click()
+    spin_until(qapp, lambda: len(gpu_download_calls) == 1 and window._setup.gpu_worker is None, what="GPU 元件下載完成")
+    assert gpu_present["ready"] is True
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_no_gpu_does_not_trigger_gpu_download(
+    qapp, temp_settings, fake_keyring, monkeypatch, tmp_path
+) -> None:
+    """沒有 NVIDIA GPU 時，同意下載 GGUF 後不觸發 GPU 元件下載。"""
+    from video_translate.app.main_window import MainWindow
+    from video_translate.core import asr, gpu_runtime, model_store
+
+    gguf_present = {"ready": False}
+    gpu_download_calls: list[int] = []
+
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: gguf_present["ready"])
+    monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
+    monkeypatch.setattr(gpu_runtime, "runtime_needed", lambda: False)
+    monkeypatch.setattr(
+        gpu_runtime,
+        "download_runtime",
+        lambda *a, **k: gpu_download_calls.append(1),
+    )
+
+    def fake_download_gguf(repo, filename, on_progress=None, should_cancel=None):  # noqa: ANN001, ANN202
+        gguf_present["ready"] = True
+        return tmp_path / filename
+
+    monkeypatch.setattr(model_store, "download_gguf", fake_download_gguf)
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert "GPU 加速元件" not in window._welcome_stage._requirement_label.text()
+
+    window._welcome_stage._start_button.click()
+    spin_until(qapp, lambda: gguf_present["ready"] and window._setup.gguf_worker is None, what="GGUF 下載完成")
+    assert gpu_download_calls == []
+    assert window._setup.gpu_worker is None
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_gpu_download_failure_shows_retryable_infobar(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """GPU 元件下載失敗不影響使用（降級 CPU）：infobar 顯示可重試錯誤，卡片收起。"""
+    from video_translate.app.main_window import MainWindow
+    from video_translate.core import asr, gpu_runtime, model_store
+
+    monkeypatch.setattr(model_store, "has_gguf", lambda filename: True)
+    monkeypatch.setattr(asr, "is_whisper_cached", lambda model_name: True)
+    monkeypatch.setattr(gpu_runtime, "is_supported_platform", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(gpu_runtime, "has_runtime", lambda: False)
+    monkeypatch.setattr(gpu_runtime, "runtime_needed", lambda: True)
+
+    def fail_download(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise model_store.DownloadError("連線逾時")
+
+    monkeypatch.setattr(gpu_runtime, "download_runtime", fail_download)
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    window._setup.on_setup_start()
+    spin_until(
+        qapp,
+        lambda: window._setup.health_infobar is not None and window._setup.gpu_worker is None,
+        what="GPU 下載失敗顯示重試橫幅",
+    )
+    assert window._setup_card.isHidden()
+    assert "連線逾時" in window._setup.health_infobar._message_label.text()
+
+    window.close()
+    qapp.processEvents()
+
+
+def test_close_window_calls_shutdown_server(
+    qapp, temp_settings, fake_keyring, monkeypatch
+) -> None:
+    """關窗時所有 worker 收掉後呼叫 llama_server.shutdown_server()；例外不影響關窗。"""
+    from video_translate.app.main_window import MainWindow
+    from video_translate.core import llama_server
+
+    calls: list[str] = []
+    monkeypatch.setattr(llama_server, "shutdown_server", lambda: calls.append("shutdown"))
+
+    window = MainWindow()
+    window.show()
+    qapp.processEvents()
+    assert window.close()
+    qapp.processEvents()
+    assert calls == ["shutdown"]
+
+    # shutdown_server 丟例外仍可正常關窗
+    def boom() -> None:
+        calls.append("boom")
+        raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(llama_server, "shutdown_server", boom)
+    window2 = MainWindow()
+    window2.show()
+    qapp.processEvents()
+    assert window2.close()
+    qapp.processEvents()
+    assert calls == ["shutdown", "boom"]

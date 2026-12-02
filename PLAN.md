@@ -246,6 +246,7 @@ src/video_translate/
 - **A5** ✅（2026-07-15～16）：Windows 支援與強健化：Windows 打包（`VideoTranslate.exe`）與根 README、claude CLI `.cmd` 解析、燒錄 stderr 死鎖修正與中途取消、模型下載完整性驗證、Windows 防睡眠、佇列改右側側欄、`main_window` 拆成多個 controller。
 - **A6** ✅（2026-08-05～06）：字階 token 化、統一動效層、Dock icon 批次總進度、打包隨附 ffmpeg、翻譯平行化＋規則式校驗。
   品質／穩定性修正：長片後段掉句（VAD 崩潰偵測重跑＋PyAV 解碼截斷時改用 ffmpeg 後援）、Hunyuan-MT 改用官方中文提示模板、佇列側欄捲軸振盪造成的堆疊溢位崩潰（Qt6Gui `0xC00000FD`）。
+- **A7** ✅（2026-12-02）：內置引擎 GPU 加速。PyPI 的 llama-cpp-python 是純 CPU 版，改為在 Windows + NVIDIA 環境下，首次使用時下載官方 llama.cpp CUDA 版 `llama-server`（b12921，約 731 MB，以 sha256 驗證）。以子行程單例執行並委派給 `LocalEngine`，閒置 5 分鐘自動釋放顯存，用 Job Object 防止留下孤兒行程。啟動失敗時自動降級回 CPU。設定頁可關閉；CLI 提供 `--cpu`。實測 271 秒日文影片翻譯時間從 124 秒降到 9 秒。
 - 未做（後續）：Windows/Linux CI matrix 建置（尚無 `.github/workflows`）、Linux 打包、簽章與公證。
 
 ## 11. 環境需求

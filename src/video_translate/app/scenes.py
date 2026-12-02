@@ -89,16 +89,29 @@ class WelcomeStage(QWidget):
         self._apply_palette()
         tokens.subscribe_color_scheme(self._apply_palette)
 
-    def set_requirements(self, needed_bytes: int, free_bytes: int) -> None:
+    def set_requirements(
+        self,
+        needed_bytes: int,
+        free_bytes: int,
+        *,
+        gpu_runtime_bytes: int = 0,
+    ) -> None:
         """更新下載規格與磁碟檢查；空間不足時擋下開始按鈕。"""
         from video_translate.core import model_store
 
-        needed = model_store.format_size(needed_bytes)
-        self._requirement_label.setText(
-            f"首次使用需下載 AI 模型（共約 {needed}），之後即可完全離線使用。"
-        )
+        total_bytes = needed_bytes + gpu_runtime_bytes
+        needed = model_store.format_size(total_bytes)
+        if gpu_runtime_bytes > 0:
+            gpu_size = model_store.format_size(gpu_runtime_bytes)
+            self._requirement_label.setText(
+                f"首次使用需下載 AI 模型（共約 {needed}，含 GPU 加速元件約 {gpu_size}），之後即可完全離線使用。"
+            )
+        else:
+            self._requirement_label.setText(
+                f"首次使用需下載 AI 模型（共約 {needed}），之後即可完全離線使用。"
+            )
         # 預估值再留 10% 緩衝，避免下載到一半塞爆磁碟
-        self._disk_ok = free_bytes > needed_bytes * 1.1
+        self._disk_ok = free_bytes > total_bytes * 1.1
         if self._disk_ok:
             self._disk_label.setText(f"磁碟可用空間：{model_store.format_size(free_bytes)}")
         else:

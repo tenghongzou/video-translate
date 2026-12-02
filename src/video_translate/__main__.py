@@ -61,6 +61,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude-model", default=None)
     parser.add_argument("--claude-cli-model", default=None, help="claude -p 的模型（haiku/sonnet/opus）")
     parser.add_argument("--whisper-model", default=None)
+    parser.add_argument(
+        "--cpu",
+        action="store_true",
+        help="內置引擎強制用 CPU（不使用 NVIDIA GPU）",
+    )
     return parser
 
 
@@ -121,6 +126,8 @@ def main() -> None:
         settings.claude_cli_model = args.claude_cli_model
     if args.whisper_model:
         settings.whisper_model = args.whisper_model
+    if args.cpu:
+        settings.embedded_gpu = False
 
     # Job.resolved_output_path() 寫死 .srt → vtt 時在 CLI 層自組輸出路徑
     output_path = args.out

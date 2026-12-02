@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 
-from video_translate.core import asr, model_store, ollama, pipeline
+from video_translate.core import asr, gpu_runtime, model_store, ollama, pipeline
 from video_translate.core.translator import create_engine
 from video_translate.core.types import EngineSettings, Job, JobCancelled
 
@@ -375,6 +375,64 @@ class GgufDownloadWorker(QThread):
                 f"下載內置模型 {self._settings.embedded_filename}："
                 f"{model_store.format_size(downloaded)}"
             )
+        if text != self._last_text:
+            self._last_text = text
+            self.progress.emit(percent, text)
+
+
+class GpuRuntimeDownloadWorker(QThread):
+    """內置引擎在 Windows + NVIDIA GPU 上缺加速元件時，下載並回報進度。"""
+
+    # (percent, text)：percent -1＝未知（indeterminate），同 GgufDownloadWorker
+    progress = Signal(int, str)
+    done = Signal(bool, str)  # (downloaded, message)；downloaded=False 且 message 為空＝不適用/取消
+
+    def __init__(self, parent=None) -> None:  # noqa: ANN001
+        super().__init__(parent)
+        self._cancelled = False
+        self._last_text = ""
+        self._last_percent = -1
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        # 元件已存在 → 不動作；偵測若失敗（例如平台尚未實作）仍容錯交由下載決定
+        try:
+            already_present = bool(gpu_runtime.has_runtime())
+        except Exception:  # noqa: BLE001
+            already_present = False
+        if already_present:
+            self.done.emit(False, "")
+            return
+        self.progress.emit(-1, "下載 GPU 加速元件…")
+        try:
+            gpu_runtime.download_runtime(
+                on_progress=self._on_download_progress,
+                should_cancel=lambda: self._cancelled,
+            )
+        except model_store.DownloadCancelled:
+            self.done.emit(False, "")
+        except model_store.DownloadError as exc:
+            self.done.emit(False, f"下載 GPU 加速元件失敗：{exc}")
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(False, f"下載 GPU 加速元件失敗：{exc}")
+        else:
+            self.done.emit(True, "GPU 加速元件下載完成")
+
+    def _on_download_progress(self, downloaded: int, total: int | None) -> None:
+        percent = -1
+        if total:
+            percent = downloaded * 100 // total
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            text = (
+                f"下載 GPU 加速元件："
+                f"{percent}%（{model_store.format_size(downloaded)} / {model_store.format_size(total)}）"
+            )
+        else:
+            text = f"下載 GPU 加速元件：{model_store.format_size(downloaded)}"
         if text != self._last_text:
             self._last_text = text
             self.progress.emit(percent, text)

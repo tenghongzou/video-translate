@@ -237,3 +237,121 @@ def test_sleep_inhibitor_restarts_dead_process(monkeypatch) -> None:
     inhibitor.stop()
     assert created[1].terminated
     assert inhibitor._proc is None
+
+
+# ---- GpuRuntimeDownloadWorker ----
+
+
+def _run_gpu_worker(qapp, worker) -> tuple[list[tuple[int, str]], list[tuple[bool, str]]]:  # noqa: ANN001
+    import time
+
+    progress_events: list[tuple[int, str]] = []
+    done_events: list[tuple[bool, str]] = []
+    worker.progress.connect(lambda pct, text: progress_events.append((pct, text)))
+    worker.done.connect(lambda ok, msg: done_events.append((ok, msg)))
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not done_events:
+            qapp.processEvents()
+            time.sleep(0.01)
+    finally:
+        worker.wait(3000)
+    qapp.processEvents()
+    return progress_events, done_events
+
+
+def test_gpu_runtime_download_worker_success_and_throttle(qapp, monkeypatch, tmp_path) -> None:
+    """下載成功：回報進度（相同百分比去重節流）並發射 done(True, ...)。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "has_runtime", lambda: False)
+
+    def fake_download(on_progress=None, should_cancel=None, transport=None):  # noqa: ANN001, ANN202
+        if on_progress is not None:
+            on_progress(50 * (1 << 20), 100 * (1 << 20))  # 50%
+            on_progress(50 * (1 << 20) + 1024, 100 * (1 << 20))  # 仍是 50% → 去重略過
+            on_progress(100 * (1 << 20), 100 * (1 << 20))  # 100%
+        return tmp_path / "runtime"
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "download_runtime", fake_download)
+    worker = worker_mod.GpuRuntimeDownloadWorker()
+    progress_events, done_events = _run_gpu_worker(qapp, worker)
+
+    assert [pct for pct, _ in progress_events] == [-1, 50, 100]
+    assert "50%" in progress_events[1][1]
+    assert done_events == [(True, "GPU 加速元件下載完成")]
+
+
+def test_gpu_runtime_download_worker_cancelled(qapp, monkeypatch) -> None:
+    """取消下載：should_cancel 變 True 丟 DownloadCancelled → done(False, '')。"""
+    import threading
+
+    from video_translate.app import worker as worker_mod
+    from video_translate.core import model_store
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "has_runtime", lambda: False)
+    started = threading.Event()
+
+    def fake_download(on_progress=None, should_cancel=None, transport=None):  # noqa: ANN001, ANN202
+        started.set()
+        while should_cancel is None or not should_cancel():
+            threading.Event().wait(0.01)
+        raise model_store.DownloadCancelled()
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "download_runtime", fake_download)
+    worker = worker_mod.GpuRuntimeDownloadWorker()
+    done_events: list[tuple[bool, str]] = []
+    worker.done.connect(lambda ok, msg: done_events.append((ok, msg)))
+    worker.start()
+    try:
+        assert started.wait(timeout=5.0)
+        worker.cancel()
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not done_events:
+            qapp.processEvents()
+            time.sleep(0.01)
+    finally:
+        worker.wait(3000)
+    qapp.processEvents()
+
+    assert done_events == [(False, "")]
+
+
+def test_gpu_runtime_download_worker_error(qapp, monkeypatch) -> None:
+    """下載失敗：DownloadError 轉為 done(False, 錯誤訊息)。"""
+    from video_translate.app import worker as worker_mod
+    from video_translate.core import model_store
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "has_runtime", lambda: False)
+
+    def fake_download(on_progress=None, should_cancel=None, transport=None):  # noqa: ANN001, ANN202
+        raise model_store.DownloadError("網路中斷")
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "download_runtime", fake_download)
+    worker = worker_mod.GpuRuntimeDownloadWorker()
+    _, done_events = _run_gpu_worker(qapp, worker)
+
+    assert done_events == [(False, "下載 GPU 加速元件失敗：網路中斷")]
+
+
+def test_gpu_runtime_download_worker_skips_when_already_present(qapp, monkeypatch) -> None:
+    """元件已存在：不呼叫 download_runtime，直接 done(False, '')。"""
+    from video_translate.app import worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "has_runtime", lambda: True)
+    called = False
+
+    def fail_download(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        nonlocal called
+        called = True
+        raise AssertionError("不應下載已存在的元件")
+
+    monkeypatch.setattr(worker_mod.gpu_runtime, "download_runtime", fail_download)
+    worker = worker_mod.GpuRuntimeDownloadWorker()
+    _, done_events = _run_gpu_worker(qapp, worker)
+
+    assert not called
+    assert done_events == [(False, "")]

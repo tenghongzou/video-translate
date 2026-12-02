@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from . import asr, asr_cache, model_store, segmenter
+from . import asr, asr_cache, gpu_runtime, model_store, segmenter
 from .burn import burn_skip_reason, burn_subtitles
 from .glossary import load_glossary
 from .subtitle import write_srt, write_vtt
 from .types import CancelCheck, EngineSettings, Job, JobCancelled, ProgressCallback, Segment
 
+_logger = logging.getLogger(__name__)
 CHUNK_SIZE = 40
 CONTEXT_LINES = 5
 
@@ -198,14 +200,25 @@ def _fail_fast(job: Job, settings: EngineSettings) -> None:
         raise FileNotFoundError(f"找不到影片檔：{job.video_path}")
     if is_chinese(job.source_lang):
         return
-    if job.engine == "embedded" and not model_store.has_gguf(settings.embedded_filename):
-        # 模型缺失由管線自動下載，不算失敗（health_check 此時必然報缺模型），
-        # 但 llama-cpp 不可用時要先擋，別讓使用者白下載 4.3 GB
+    if job.engine == "embedded":
         from .translator.embedded import _llama_cpp_available
 
-        if not _llama_cpp_available():
-            raise TranslationError("內置引擎不可用：llama-cpp-python 未安裝")
-        return
+        if not model_store.has_gguf(settings.embedded_filename):
+            # 模型缺失由管線自動下載，不算失敗（health_check 此時必然報缺模型），
+            # 但既沒有 llama-cpp 又不可能走 GPU 時要先擋，別讓使用者白下載 4.3 GB
+            if not _llama_cpp_available() and not (
+                settings.embedded_gpu
+                and (gpu_runtime.gpu_available() or gpu_runtime.runtime_needed())
+            ):
+                raise TranslationError("內置引擎不可用：llama-cpp-python 未安裝")
+            return
+        if (
+            not _llama_cpp_available()
+            and settings.embedded_gpu
+            and gpu_runtime.runtime_needed()
+        ):
+            # GGUF 已在、GPU 元件缺失由管線自動下載，不要求 llama-cpp-python
+            return
     engine = create_engine(job.engine, settings)
     try:
         ok, message = engine.health_check()
@@ -247,6 +260,41 @@ def _ensure_embedded_model(
     except model_store.DownloadCancelled as exc:
         raise JobCancelled() from exc
     # DownloadError 不攔：讓它往上冒，worker 會顯示錯誤訊息
+
+
+def _ensure_embedded_gpu_runtime(
+    settings: EngineSettings,
+    on_progress: ProgressCallback,
+    should_cancel: CancelCheck | None,
+) -> None:
+    """偵測到 NVIDIA GPU 且 GPU 元件未下載時，帶進度下載 llama-server CUDA 元件。
+
+    使用者取消轉成 JobCancelled；下載失敗（DownloadError）不擋流程——
+    記警告並透過 on_progress 提示，後續由內置引擎改以 CPU 繼續執行。
+    """
+    if not settings.embedded_gpu or not gpu_runtime.runtime_needed():
+        return
+    size_text = model_store.format_size(gpu_runtime.RUNTIME_SIZE_ESTIMATE)
+    on_progress("translate", 0, 0, f"下載 GPU 加速元件（{size_text}，首次使用）…")
+    last = ""
+
+    def _report(done: int, total: int | None) -> None:
+        nonlocal last
+        msg = f"下載 GPU 加速元件 {done * 100 // total}%…" if total else "下載 GPU 加速元件…"
+        if msg != last:
+            last = msg
+            on_progress("translate", 0, 0, msg)
+
+    try:
+        gpu_runtime.download_runtime(
+            on_progress=_report,
+            should_cancel=should_cancel,
+        )
+    except model_store.DownloadCancelled as exc:
+        raise JobCancelled() from exc
+    except model_store.DownloadError as exc:
+        _logger.warning("GPU 加速元件下載失敗，改以 CPU 繼續：%s", exc)
+        on_progress("translate", 0, 0, f"GPU 加速元件下載失敗，改以 CPU 繼續（{exc}）")
 
 
 def run(
@@ -298,6 +346,7 @@ def run(
     else:
         if job.engine == "embedded":
             _ensure_embedded_model(settings, on_progress, should_cancel)
+            _ensure_embedded_gpu_runtime(settings, on_progress, should_cancel)
         engine = create_engine(job.engine, settings)
         try:
             on_progress("translate", 0, len(segments), "準備翻譯…")

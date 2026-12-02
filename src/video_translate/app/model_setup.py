@@ -25,11 +25,12 @@ from video_translate.app.qt_utils import disconnect_all
 from video_translate.app.settings_dialog import ENGINE_OPTIONS
 from video_translate.app.worker import (
     GgufDownloadWorker,
+    GpuRuntimeDownloadWorker,
     HealthCheckWorker,
     ModelPullWorker,
     WhisperDownloadWorker,
 )
-from video_translate.core import asr, model_store
+from video_translate.core import asr, gpu_runtime, model_store
 
 
 class ModelSetupController(QObject):
@@ -44,32 +45,66 @@ class ModelSetupController(QObject):
         self.pull_attempted: set[tuple[str, str]] = set()  # (base_url, model) 每會話只自動 pull 一次
         self.gguf_worker: GgufDownloadWorker | None = None
         self.gguf_attempted: set[tuple[str, str]] = set()  # (repo, filename) 每會話只自動下載一次
+        self.gpu_worker: GpuRuntimeDownloadWorker | None = None
+        self.gpu_attempted = False  # 每會話只自動下載一次（重試時重設）
         self.whisper_worker: WhisperDownloadWorker | None = None
         self.whisper_attempted: set[str] = set()  # 每會話只自動下載一次
         self.health_infobar: widgets.InlineBanner | None = None  # 引擎未就緒的常駐橫幅
+        self._showing_gpu_error = False  # 目前橫幅為 GPU 元件下載失敗的可重試提示
         self.last_health_ok: bool | None = None  # 上次健康結果；同一狀態不重複彈 InfoBar
         self.last_health_message = ""  # 最近一次健康訊息（稍後再說時餵給 banner）
         # 首次設定同意狀態：模型下載必須經使用者明確同意才開始
         self.consent = False
         self.declined = False
-        self.two_steps = False  # GGUF 與 whisper 都缺 → 進度文案帶「步驟 k/2」
+        self.two_steps = False  # 多步驟下載敘事（進度文案帶「步驟 k/n」）
+        self._download_steps: list[str] = []
 
-    # ---- 首次設定：歡迎頁同意 → GGUF + whisper 合併下載 ----
+    # ---- 首次設定：歡迎頁同意 → GGUF + GPU 元件 + whisper 合併下載 ----
 
     @property
     def _settings(self):  # noqa: ANN202 - EngineSettings（永遠讀 window 的最新值）
         return self._window._engine_settings
 
+    def _gpu_runtime_needed(self) -> bool:
+        """內置引擎啟用 GPU 且本機有 NVIDIA GPU 但缺元件時回 True；例外視為沒有 GPU。"""
+        if self._window._current_engine() != "embedded":
+            return False
+        if not self._settings.embedded_gpu:
+            return False
+        try:
+            return bool(gpu_runtime.runtime_needed())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _step_prefix(self, step: str) -> str:
+        total = len(self._download_steps)
+        if total >= 2 and step in self._download_steps:
+            idx = self._download_steps.index(step) + 1
+            return f"步驟 {idx}/{total}："
+        return ""
+
     def on_setup_start(self) -> None:
         """歡迎頁「下載並開始使用」：這是模型下載唯一的同意入口。"""
         self.consent = True
         gguf_missing = not model_store.has_gguf(self._settings.embedded_filename)
+        gpu_missing = self._gpu_runtime_needed()
         whisper_missing = not asr.is_whisper_cached(self._settings.whisper_model)
-        self.two_steps = gguf_missing and whisper_missing
+        self._download_steps = [
+            name
+            for name, missing in (
+                ("gguf", gguf_missing),
+                ("gpu", gpu_missing),
+                ("whisper", whisper_missing),
+            )
+            if missing
+        ]
+        self.two_steps = len(self._download_steps) >= 2
         self.close_infobar()
         self._window._update_scene()  # 歡迎頁 → 拖放區（下載期間可以先排隊）
         if gguf_missing:
             self._maybe_download_gguf()
+        elif gpu_missing:
+            self._maybe_download_gpu_runtime()
         elif whisper_missing:
             self._start_whisper_download()
 
@@ -83,7 +118,7 @@ class ModelSetupController(QObject):
             self.show_infobar(self.last_health_message)
 
     def retry_download(self) -> None:
-        """下載失敗後的重試入口（卡片與 banner 共用）：依缺哪個模型續跑。"""
+        """下載失敗後的重試入口（卡片與 banner 共用）：依缺哪個項目續跑。"""
         self.consent = True
         self.close_infobar()
         self.last_health_ok = None  # 下次健康結果重新評估是否要彈
@@ -92,6 +127,9 @@ class ModelSetupController(QObject):
                 (self._settings.embedded_repo, self._settings.embedded_filename)
             )
             self._maybe_download_gguf()
+        elif self._gpu_runtime_needed():
+            self.gpu_attempted = False
+            self._maybe_download_gpu_runtime()
         elif not asr.is_whisper_cached(self._settings.whisper_model):
             self.whisper_attempted.discard(self._settings.whisper_model)
             self._start_whisper_download()
@@ -126,12 +164,22 @@ class ModelSetupController(QObject):
         self.last_health_message = message
         self._update_infobar(ok, message)
         # 來源選「中文」時不會用到翻譯引擎，別為此自動下載模型；
-        # 內置模型下載必須經使用者同意（歡迎頁/banner 的下載按鈕）
-        if not ok and self._window._current_lang() != "zh":
-            if self._window._current_engine() == "local":
-                self._maybe_auto_pull()
-            elif self._window._current_engine() == "embedded" and self.consent:
-                self._maybe_download_gguf()
+        # 內置模型／GPU 元件下載必須經使用者同意（歡迎頁/banner 的下載按鈕）
+        if self._window._current_lang() != "zh":
+            if not ok:
+                if self._window._current_engine() == "local":
+                    self._maybe_auto_pull()
+                elif self._window._current_engine() == "embedded" and self.consent:
+                    if not model_store.has_gguf(self._settings.embedded_filename):
+                        self._maybe_download_gguf()
+                    elif self._gpu_runtime_needed():
+                        self._maybe_download_gpu_runtime()
+            elif (
+                self._window._current_engine() == "embedded"
+                and self.consent
+                and self._gpu_runtime_needed()
+            ):
+                self._maybe_download_gpu_runtime()
 
     # ---- 引擎未就緒橫幅（嵌在版面最上方，不飄浮）----
 
@@ -140,9 +188,27 @@ class ModelSetupController(QObject):
         if ok == self.last_health_ok:
             return
         self.last_health_ok = ok
+        if ok and self._showing_gpu_error:
+            # GPU 加速元件失敗時引擎仍可以 CPU 就緒，保留可重試提示
+            return
         self.close_infobar()
         if not ok:
             self.show_infobar(message)
+
+    def _show_gpu_error_infobar(self, message: str) -> None:
+        """顯示 GPU 加速元件下載失敗的可重試橫幅（降級 CPU 仍可正常翻譯）。"""
+        window = self._window
+        if not window._welcome_stage.isHidden() or window._current_lang() == "zh":
+            return
+        self.close_infobar()
+        self._showing_gpu_error = True
+        banner = widgets.InlineBanner(
+            f"{message}（可先以 CPU 模式翻譯）", window.centralWidget()
+        )
+        banner.add_action("重試下載", self.retry_download)
+        banner.closed.connect(self._on_infobar_closed)
+        window._root_layout.insertWidget(0, banner)
+        self.health_infobar = banner
 
     def show_infobar(self, message: str, *, retry_download: bool = False) -> None:
         """顯示「翻譯引擎未就緒」橫幅；retry_download 時附「重試下載」按鈕。
@@ -172,12 +238,14 @@ class ModelSetupController(QObject):
         banner = self.sender()
         if self.health_infobar is banner:
             self.health_infobar = None
+            self._showing_gpu_error = False
         if isinstance(banner, QWidget):
             self._window._root_layout.removeWidget(banner)
             banner.deleteLater()
 
     def close_infobar(self) -> None:
         banner, self.health_infobar = self.health_infobar, None
+        self._showing_gpu_error = False
         if banner is not None:
             self._window._root_layout.removeWidget(banner)
             banner.deleteLater()
@@ -226,7 +294,7 @@ class ModelSetupController(QObject):
         self.gguf_attempted.add(key)
         # 模型真的缺才顯示首次設定卡片（健康檢查失敗可能另有原因）
         if not model_store.has_gguf(self._settings.embedded_filename):
-            prefix = "步驟 1/2：" if self.two_steps else ""
+            prefix = self._step_prefix("gguf")
             self._window._setup_card.show_progress(
                 f"{prefix}準備下載 {self._settings.embedded_filename}…"
             )
@@ -240,7 +308,7 @@ class ModelSetupController(QObject):
 
     def _on_gguf_progress(self, percent: int, text: str) -> None:
         # 首次設定卡片吃同一份進度（結構化百分比）；header 只放短句
-        prefix = "步驟 1/2：" if self.two_steps else ""
+        prefix = self._step_prefix("gguf")
         self._window._setup_card.show_progress(f"{prefix}{text}", percent)
         if self._window._current_engine() == "embedded":
             self._window._health_label.setText("正在下載翻譯模型…")
@@ -250,8 +318,10 @@ class ModelSetupController(QObject):
         window = self._window
         if downloaded:
             self.start_health_check()  # 重新檢查 → 顯示「內置引擎就緒」
-            # 合併下載敘事：翻譯模型完成後接著語音辨識模型（步驟 2/2）
-            if not asr.is_whisper_cached(self._settings.whisper_model):
+            # 合併下載敘事：翻譯模型完成後依序接 GPU 加速元件（若需要）與語音辨識模型
+            if self._gpu_runtime_needed():
+                self._maybe_download_gpu_runtime()
+            elif not asr.is_whisper_cached(self._settings.whisper_model):
                 self._start_whisper_download()
             else:
                 window._setup_card.hide()
@@ -281,14 +351,71 @@ class ModelSetupController(QObject):
         # 同 health worker：不 deleteLater，交由父物件（視窗）銷毀
         worker.wait(3000)
 
-    # ---- 語音辨識模型預下載（首次設定步驟 2）----
+    # ---- 內置引擎自動下載 GPU 加速元件 ----
+
+    def _maybe_download_gpu_runtime(self) -> None:
+        if self.gpu_worker is not None or self.gpu_attempted:
+            return
+        if not self._gpu_runtime_needed():
+            return
+        self.gpu_attempted = True
+        prefix = self._step_prefix("gpu")
+        self._window._setup_card.show_progress(f"{prefix}準備下載 GPU 加速元件…")
+        self._window._setup_card.show()
+        worker = GpuRuntimeDownloadWorker(self._window)
+        worker.progress.connect(self._on_gpu_progress)
+        worker.done.connect(self._on_gpu_done)
+        worker.finished.connect(lambda w=worker: self._cleanup_gpu_worker(w))
+        self.gpu_worker = worker
+        worker.start()
+
+    def _on_gpu_progress(self, percent: int, text: str) -> None:
+        prefix = self._step_prefix("gpu")
+        self._window._setup_card.show_progress(f"{prefix}{text}", percent)
+        if self._window._current_engine() == "embedded":
+            self._window._health_label.setText("正在下載 GPU 加速元件…")
+            self._window._engine_dot.setToolTip(text)
+
+    def _on_gpu_done(self, downloaded: bool, message: str) -> None:
+        window = self._window
+        if downloaded:
+            self.close_infobar()
+            self.start_health_check()
+            if not asr.is_whisper_cached(self._settings.whisper_model):
+                self._start_whisper_download()
+            else:
+                window._setup_card.hide()
+                window._notify(
+                    "模型準備完成", "可以開始翻譯影片了",
+                    QSystemTrayIcon.MessageIcon.Information,
+                )
+                window._announce("模型準備完成，可以開始翻譯影片了")
+        elif message:
+            # GPU 加速元件下載失敗不影響使用（降級為 CPU）：
+            # infobar 顯示可重試的錯誤即可；若 whisper 尚未下載則繼續下載
+            self._show_gpu_error_infobar(message)
+            if not asr.is_whisper_cached(self._settings.whisper_model):
+                self._start_whisper_download()
+            else:
+                window._setup_card.hide()
+                self.start_health_check()
+        else:
+            # 不適用（已有元件／取消）：保留原訊息，卡片收起
+            window._setup_card.hide()
+
+    def _cleanup_gpu_worker(self, worker: GpuRuntimeDownloadWorker) -> None:
+        if self.gpu_worker is worker:
+            self.gpu_worker = None
+        worker.wait(3000)
+
+    # ---- 語音辨識模型預下載（首次設定最後步驟）----
 
     def _start_whisper_download(self) -> None:
         model_name = self._settings.whisper_model
         if self.whisper_worker is not None or model_name in self.whisper_attempted:
             return
         self.whisper_attempted.add(model_name)
-        prefix = "步驟 2/2：" if self.two_steps else ""
+        prefix = self._step_prefix("whisper")
         self._window._setup_card.show_progress(f"{prefix}準備下載語音辨識模型 {model_name}…")
         self._window._setup_card.show()
         worker = WhisperDownloadWorker(self._settings, self._window)
@@ -299,7 +426,7 @@ class ModelSetupController(QObject):
         worker.start()
 
     def _on_whisper_progress(self, percent: int, text: str) -> None:
-        prefix = "步驟 2/2：" if self.two_steps else ""
+        prefix = self._step_prefix("whisper")
         self._window._setup_card.show_progress(f"{prefix}{text}", percent)
         if self._window._current_engine() == "embedded":
             self._window._health_label.setText("正在下載語音辨識模型…")
@@ -344,7 +471,12 @@ class ModelSetupController(QObject):
         self.health_token += 1
 
     def cancel_downloads(self) -> None:
-        for downloader in (self.pull_worker, self.gguf_worker, self.whisper_worker):
+        for downloader in (
+            self.pull_worker,
+            self.gguf_worker,
+            self.gpu_worker,
+            self.whisper_worker,
+        ):
             if downloader is not None:
                 downloader.cancel()
 
@@ -353,7 +485,12 @@ class ModelSetupController(QObject):
             *self.health_workers,
             *(
                 w
-                for w in (self.pull_worker, self.gguf_worker, self.whisper_worker)
+                for w in (
+                    self.pull_worker,
+                    self.gguf_worker,
+                    self.gpu_worker,
+                    self.whisper_worker,
+                )
                 if w is not None
             ),
         ]
@@ -363,9 +500,15 @@ class ModelSetupController(QObject):
         for checker in list(self.health_workers):
             disconnect_all(checker.result, checker.finished)
         self.health_workers.clear()
-        for downloader in (self.pull_worker, self.gguf_worker, self.whisper_worker):
+        for downloader in (
+            self.pull_worker,
+            self.gguf_worker,
+            self.gpu_worker,
+            self.whisper_worker,
+        ):
             if downloader is not None:
                 disconnect_all(downloader.progress, downloader.done, downloader.finished)
         self.pull_worker = None
         self.gguf_worker = None
+        self.gpu_worker = None
         self.whisper_worker = None

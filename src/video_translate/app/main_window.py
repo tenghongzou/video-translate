@@ -410,8 +410,17 @@ class MainWindow(QMainWindow):
             needed += model_store.WHISPER_SIZE_ESTIMATES.get(
                 self._engine_settings.whisper_model, 3_100_000_000
             )
+        gpu_bytes = 0
+        if self._engine_settings.embedded_gpu:
+            try:
+                from video_translate.core import gpu_runtime
+
+                if gpu_runtime.runtime_needed():
+                    gpu_bytes = gpu_runtime.RUNTIME_SIZE_ESTIMATE
+            except Exception:  # noqa: BLE001
+                gpu_bytes = 0
         free = shutil.disk_usage(Path.home()).free
-        self._welcome_stage.set_requirements(needed, free)
+        self._welcome_stage.set_requirements(needed, free, gpu_runtime_bytes=gpu_bytes)
 
     def _update_scene(self) -> None:
         """中央舞台場景切換：首次見面＝歡迎頁；空＝拖放區撐滿；
@@ -883,7 +892,15 @@ class MainWindow(QMainWindow):
             self._worker.jobCancelled,
         )
         self._setup.disconnect_and_clear()
-        # 4) 依「最終」狀態寫入待續跑佇列：收尾期間完成的不再存（done），
+        # 4) 所有 worker 都已收掉，關閉常駐的 GPU 推論子行程（llama-server），
+        #    避免關窗後殘留孤兒行程；任何例外都不阻礙正常關窗
+        try:
+            from video_translate.core import llama_server
+
+            llama_server.shutdown_server()
+        except Exception:  # noqa: BLE001
+            pass
+        # 5) 依「最終」狀態寫入待續跑佇列：收尾期間完成的不再存（done），
         #    被關窗中斷的（cancelled/仍 running）與排隊中的照存，下次自動繼續
         queue_store.save_pending(
             [
