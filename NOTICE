@@ -1,0 +1,20 @@
+VideoTranslate
+Copyright 2026 tenghongzou
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product bundles or downloads third-party components that are licensed
+under their own terms, including FFmpeg (GPL-3.0, bundled as an unmodified
+standalone executable), PyAV with embedded FFmpeg libraries (LGPL/GPL), and
+Qt for Python / PySide6 (LGPL-3.0). See packaging/licenses/THIRD-PARTY-NOTICES.md
+(shipped as licenses/THIRD-PARTY-NOTICES.md in the packaged app).
+
+Machine-learning models are NOT included in this product. They are downloaded
+by the user on first use from their original publishers and remain subject to
+their own licenses:
+
+- Whisper large-v3 (faster-whisper conversion by Systran): MIT License.
+- Tencent Hunyuan-MT-7B (GGUF quantization by mradermacher):
+  Tencent Hunyuan is licensed under the Tencent Hunyuan Community License
+  Agreement, Copyright © 2025 Tencent. All Rights Reserved. The trademark
+  rights of "Tencent Hunyuan" are owned by Tencent or its affiliate.

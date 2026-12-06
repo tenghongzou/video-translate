@@ -1,10 +1,33 @@
 # VideoTranslate
 
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/tenghongzou/video-translate)](https://github.com/tenghongzou/video-translate/releases/latest)
+
 影片自動字幕翻譯工具：把**日文／英文**語音影片轉成**台灣繁體中文**字幕（SRT／VTT），
 中文影片則免翻譯直接輸出繁中字幕。內建 GUI（拖放佇列）與 CLI 兩種操作方式。
 
 管線：`faster-whisper` 語音辨識 → 斷句 → 翻譯引擎 → OpenCC 轉台灣繁體 → 寫字幕
 （可選雙語、可選燒錄進影片）。
+
+---
+
+## 下載與安裝
+
+到 [Releases](https://github.com/tenghongzou/video-translate/releases/latest) 下載最新版：
+
+| 平台 | 檔案 | 說明 |
+| --- | --- | --- |
+| Windows 10/11 x64 | `VideoTranslate-<版本>-windows-x64.zip` | 解壓後執行 `VideoTranslate.exe` |
+| macOS (Apple Silicon) | 尚未提供預編譯版 | 可依下方「打包成桌面 App」自行建置 |
+
+1. 解壓縮到任意資料夾（路徑可含中文），執行 `VideoTranslate.exe`。
+2. 程式**未簽章**，Windows SmartScreen 可能攔阻：點「其他資訊」→「仍要執行」。
+3. 首次啟動依歡迎頁指示同意下載模型（語音辨識約 3 GB、內置翻譯模型約 4.3 GB；
+   NVIDIA 顯卡另會下載約 731 MB 的 GPU 加速元件）。
+4. 把影片拖進視窗即可開始，字幕會輸出到影片旁的 `<檔名>.zh-TW.srt`。
+
+> ⚠️ 預設翻譯模型 Tencent Hunyuan-MT **不授權於歐盟、英國及南韓使用**。
+> 位於這些地區請在「設定」改用 Claude 引擎。詳見 [`TERMS.md`](TERMS.md)。
 
 ---
 
@@ -30,7 +53,10 @@
   從原始碼執行時需自行安裝並在 PATH 中）
   - Windows：`winget install Gyan.FFmpeg`（燒錄需含 libass 的版本）
   - macOS：`brew install ffmpeg`
-- **GPU（選用）**：有 NVIDIA GPU 時 `faster-whisper` 會大幅加速；無 GPU 亦可 CPU 執行。
+- **GPU（選用）**：有 NVIDIA GPU 時語音辨識與內置翻譯引擎都會自動用 GPU 加速
+  （**不需安裝 CUDA Toolkit**，只要有顯示卡驅動）；內置引擎首次使用時會下載官方
+  llama.cpp CUDA 版 `llama-server`（以 sha256 驗證），無 GPU 或啟動失敗時自動退回 CPU。
+  CLI 可加 `--cpu` 強制 CPU。
 - 語音辨識模型（whisper `large-v3`）與內置翻譯模型皆**首次使用時自動下載**，不含在程式內。
 
 ---
@@ -80,6 +106,7 @@ video-translate <影片> [選項]
 | `--local-model` / `--local-url` | Ollama 模型 / 端點 | 見下 |
 | `--claude-model` | Claude API 模型 | `claude-opus-4-8` |
 | `--claude-cli-model` | `claude -p` 模型（haiku/sonnet/opus） | `haiku` |
+| `--cpu` | 停用 GPU，語音辨識與內置引擎都用 CPU | 關 |
 
 範例：
 
@@ -147,10 +174,36 @@ dist/VideoTranslate.app/Contents/MacOS/VideoTranslate --self-check
 
 ---
 
+## 隱私
+
+- 沒有遙測或使用統計，作者收不到任何資料。
+- `embedded`／`local` 引擎全程在本機處理。
+- 選用 `claude`／`claude-cli` 引擎時，**辨識出的文字**（不含影音）會送到 Anthropic 翻譯。
+- 只會連線 Hugging Face（下載模型）、GitHub（下載 GPU 元件）與你選用的翻譯服務。
+
+詳見 [`TERMS.md`](TERMS.md)。
+
+---
+
 ## 開發
 
 ```bash
+.venv\Scripts\python -m pip install -e . pytest
 .venv\Scripts\python -m pytest        # 執行測試
 ```
 
 專案規劃見 [`PLAN.md`](PLAN.md)。
+
+---
+
+## 授權與條款
+
+- 本專案原始碼採 **[Apache License 2.0](LICENSE)**，另見 [`NOTICE`](NOTICE)。
+- 打包版隨附 **FFmpeg（GPL-3.0，未修改的獨立執行檔）** 及其他第三方元件，
+  授權與對應原始碼見 [`packaging/licenses/THIRD-PARTY-NOTICES.md`](packaging/licenses/THIRD-PARTY-NOTICES.md)。
+- 模型權重不含在本專案內，首次使用時下載，適用各自授權：
+  Whisper large-v3（MIT）、Tencent Hunyuan-MT-7B（Tencent Hunyuan Community License，有地域與用途限制）。
+- 使用條款、免責聲明、著作權責任與隱私說明：**[`TERMS.md`](TERMS.md)**。
+  使用本軟體即表示同意該條款。
+
+翻譯受著作權保護的影片並散布字幕前，請先取得權利人同意。

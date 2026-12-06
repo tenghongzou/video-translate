@@ -29,6 +29,24 @@
 原始碼：https://github.com/PyAV-Org/pyav-ffmpeg （FFmpeg 建置腳本與版本釘選）、
 https://code.videolan.org/videolan/x264 、https://bitbucket.org/multicoreware/x265_git 。
 
+## 首次使用時下載的元件（不隨包散布）
+
+以下元件不含在安裝檔內，由使用者的電腦首次使用時直接向原發布者下載，適用各自條款：
+
+- **Whisper large-v3**（Systran/faster-whisper-large-v3，Hugging Face）：MIT。
+- **Tencent Hunyuan-MT-7B**（mradermacher/Hunyuan-MT-7B-GGUF，Hugging Face）：
+  Tencent Hunyuan Community License Agreement（不適用於歐盟、英國、南韓；
+  使用限制見 `TERMS.md`）。
+  Tencent Hunyuan is licensed under the Tencent Hunyuan Community License Agreement,
+  Copyright © 2025 Tencent. All Rights Reserved. The trademark rights of
+  "Tencent Hunyuan" are owned by Tencent or its affiliate.
+- **llama.cpp `llama-server` CUDA build**（ggml-org/llama.cpp GitHub Releases）：MIT；
+  其附帶的 CUDA runtime DLL 依 NVIDIA CUDA Toolkit EULA 之可再散布條款。
+
+## 本專案
+
+VideoTranslate 本身依 Apache License 2.0 授權（`LICENSE`、`NOTICE`）。
+
 ## 其他
 
 其餘 Python 相依（PySide6/Qt、faster-whisper、ctranslate2、onnxruntime、

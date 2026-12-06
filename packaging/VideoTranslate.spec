@@ -31,7 +31,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 SPEC_DIR = Path(SPECPATH).resolve()  # noqa: F821 - SPECPATH 由 PyInstaller 注入
 PROJECT_ROOT = SPEC_DIR.parent
 
-# 版本以 pyproject.toml 為唯一來源（目前 0.1.0）
+# 版本以 pyproject.toml 為唯一來源（目前 1.0.0）
 with open(PROJECT_ROOT / "pyproject.toml", "rb") as f:
     APP_VERSION = tomllib.load(f)["project"]["version"]
 
@@ -64,6 +64,8 @@ binaries += [(str(_VENDOR_FFMPEG), ".")]
 
 # ffmpeg（GPL）授權全文與第三方聲明，隨產物散布是 GPL 的散布義務
 datas += [(str(PROJECT_ROOT / "packaging" / "licenses"), "licenses")]
+# 本專案授權（Apache-2.0）、NOTICE 與使用條款
+datas += [(str(PROJECT_ROOT / n), "licenses") for n in ("LICENSE", "NOTICE", "TERMS.md")]
 
 hiddenimports = [
     # App 圖示以 SVG render：QtSvg 沒被任何模組顯式 import（QPixmap 走

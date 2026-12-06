@@ -57,6 +57,8 @@ binaries += [(str(_VENDOR_FFMPEG), ".")]
 
 # ffmpeg（GPLv3）授權全文與第三方聲明，隨產物散布是 GPL 的散布義務
 datas += [(str(PROJECT_ROOT / "packaging" / "licenses"), "licenses")]
+# 本專案授權（Apache-2.0）、NOTICE 與使用條款
+datas += [(str(PROJECT_ROOT / n), "licenses") for n in ("LICENSE", "NOTICE", "TERMS.md")]
 
 hiddenimports = [
     "PySide6.QtSvg",
